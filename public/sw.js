@@ -1,4 +1,4 @@
-const CACHE_NAME = 'linguamaster-shell-v4.0.1-mobile';
+const CACHE_NAME = 'linguamaster-shell-v4.0.1-sec1';
 const PRECACHE_URLS = [
   '/',
   '/index.html',
@@ -9,6 +9,12 @@ const PRECACHE_URLS = [
   '/apple-touch-icon.png',
   '/manifest.webmanifest',
 ];
+
+function safeCachePut(cache: Cache, key: RequestInfo | URL, response: Response) {
+  return cache.put(key, response).catch(() => {
+    // Ignore cache quota exhaustion cleanly without breaking offline/online fetches
+  });
+}
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -28,6 +34,7 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
+  // Strictly never cache API endpoints (sessions, documents, live dictionary, TTS) or cross-origin requests
   if (
     event.request.method !== 'GET' ||
     url.origin !== self.location.origin ||
@@ -45,7 +52,7 @@ self.addEventListener('fetch', (event) => {
           const contentType = response.headers.get('content-type') || '';
           if (response && response.status === 200 && contentType.includes('application/json')) {
             const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(cleanUrl, clone));
+            caches.open(CACHE_NAME).then((cache) => safeCachePut(cache, cleanUrl, clone));
           }
           return response;
         })
@@ -59,7 +66,7 @@ self.addEventListener('fetch', (event) => {
       .then((response) => {
         if (response && response.status === 200 && response.type === 'basic') {
           const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          caches.open(CACHE_NAME).then((cache) => safeCachePut(cache, event.request, clone));
         }
         return response;
       })

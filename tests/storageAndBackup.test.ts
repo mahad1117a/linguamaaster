@@ -67,7 +67,7 @@ describe('Offline Storage Migrations, Recovery & Pack Validation', () => {
     expect(result.state.profile.name).toBe('Learner');
   });
 
-  it('rejects malformed or script-like JSON pack uploads and accepts valid schema packs', () => {
+  it('rejects malformed, oversized, or script-like JSON pack uploads and strips prototype keys', () => {
     const bad = validateCustomPackJSON('<script>alert(1)</script>');
     expect(bad.valid).toBe(false);
 
@@ -76,27 +76,18 @@ describe('Offline Storage Migrations, Recovery & Pack Validation', () => {
     );
     expect(missingVocab.valid).toBe(false);
 
-    const good = validateCustomPackJSON(
-      JSON.stringify({
-        schemaVersion: 1,
-        languageId: 'de',
-        packName: 'Engineering Pack',
-        version: '1.0.0',
-        vocabulary: [
-          {
-            word: 'die Zeichnung',
-            meaningEn: 'Drawing / Blueprint',
-            meaningUr: 'نقشہ',
-            cefrLevel: 'B1',
-          },
-        ],
-      })
-    );
+    const oversizedPack = ' '.repeat(5 * 1024 * 1024 + 50);
+    expect(validateCustomPackJSON(oversizedPack).valid).toBe(false);
+
+    const pollutedJson =
+      '{"schemaVersion":1,"languageId":"de","packName":"Safe Pack","__proto__":{"polluted":true},"vocabulary":[{"word":"das Haus","meaningEn":"House","meaningUr":"گھر"}]}';
+    const good = validateCustomPackJSON(pollutedJson);
     expect(good.valid).toBe(true);
     expect(good.pack?.vocabulary).toHaveLength(1);
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
   });
 
-  it('validates and migrates exported backup JSON payloads', () => {
+  it('validates exported backup JSON payloads and rejects oversized, corrupt, or unsupported-schema backups', () => {
     const def = createDefaultState();
     const rawBackup = JSON.stringify({
       schemaVersion: 1,
@@ -113,5 +104,25 @@ describe('Offline Storage Migrations, Recovery & Pack Validation', () => {
     expect(res.valid).toBe(true);
     expect(res.payload?.schemaVersion).toBe(CURRENT_STATE_SCHEMA_VERSION);
     expect(res.payload?.profile.name).toBe('Tariq');
+
+    const oversizedBackup = 'a'.repeat(10 * 1024 * 1024 + 100);
+    expect(validateBackupPayload(oversizedBackup).valid).toBe(false);
+
+    const badSchema = validateBackupPayload(
+      JSON.stringify({
+        schemaVersion: 999,
+        profile: def.profile,
+      })
+    );
+    expect(badSchema.valid).toBe(false);
+
+    const malformedRevisions = validateBackupPayload(
+      JSON.stringify({
+        schemaVersion: 2,
+        profile: def.profile,
+        revisions: 'not-an-array',
+      })
+    );
+    expect(malformedRevisions.valid).toBe(false);
   });
 });

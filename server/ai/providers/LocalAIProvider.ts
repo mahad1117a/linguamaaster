@@ -10,6 +10,13 @@ import {
   buildDocumentQuestionPrompt,
 } from '../prompts/documentPrompts.ts';
 import { validateAIAnalysisPayload } from '../validators/responseValidator.ts';
+import {
+  assertSafeOutboundUrl,
+  readResponseBufferWithLimit,
+  safeFetch,
+} from '../../security/ssrfGuard.ts';
+
+const MAX_AI_RESPONSE_BYTES = 1024 * 1024;
 
 export class LocalAIProvider implements AIProvider {
   readonly kind = 'local-ai' as const;
@@ -23,6 +30,14 @@ export class LocalAIProvider implements AIProvider {
 
   private get modelName(): string {
     return process.env.LOCAL_AI_MODEL?.trim() || 'llama3.2';
+  }
+
+  private get urlPolicy() {
+    return {
+      allowHttp: true,
+      allowLoopback: true,
+      allowPrivateNetwork: process.env.ALLOW_LOCAL_AI_PRIVATE_NET === 'true',
+    };
   }
 
   async checkAvailability(): Promise<ProviderAvailability> {
@@ -39,9 +54,9 @@ export class LocalAIProvider implements AIProvider {
     }
 
     try {
-      const parsed = new URL(this.endpoint);
+      const parsed = await assertSafeOutboundUrl(this.endpoint, this.urlPolicy);
       const healthUrl = `${parsed.origin}/api/tags`;
-      const res = await fetch(healthUrl, { signal: AbortSignal.timeout(1500) });
+      const res = await safeFetch(healthUrl, {}, { ...this.urlPolicy, timeoutMs: 1500 });
       if (!res.ok) {
         return {
           kind: this.kind,
@@ -88,25 +103,29 @@ export class LocalAIProvider implements AIProvider {
       doc.chunks
     );
 
-    const res = await fetch(this.endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(12000),
-      body: JSON.stringify({
-        model: this.modelName,
-        messages: [
-          { role: 'system', content: 'Respond strictly with valid JSON.' },
-          { role: 'user', content: prompt },
-        ],
-        stream: false,
-      }),
-    });
+    const res = await safeFetch(
+      this.endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.modelName,
+          messages: [
+            { role: 'system', content: 'Respond strictly with valid JSON.' },
+            { role: 'user', content: prompt },
+          ],
+          stream: false,
+        }),
+      },
+      { ...this.urlPolicy, timeoutMs: 12000 }
+    );
 
     if (!res.ok) {
       throw new Error(`Local AI request failed (${res.status})`);
     }
 
-    const data = (await res.json()) as {
+    const buf = await readResponseBufferWithLimit(res, MAX_AI_RESPONSE_BYTES);
+    const data = JSON.parse(buf.toString('utf8')) as {
       choices?: { message?: { content?: string } }[];
       message?: { content?: string };
     };
@@ -141,21 +160,25 @@ export class LocalAIProvider implements AIProvider {
 
     const prompt = buildDocumentQuestionPrompt(doc.metadata.fileName, question, relevant);
 
-    const res = await fetch(this.endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(12000),
-      body: JSON.stringify({
-        model: this.modelName,
-        messages: [{ role: 'user', content: prompt }],
-        stream: false,
-      }),
-    });
+    const res = await safeFetch(
+      this.endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.modelName,
+          messages: [{ role: 'user', content: prompt }],
+          stream: false,
+        }),
+      },
+      { ...this.urlPolicy, timeoutMs: 12000 }
+    );
 
     if (!res.ok) {
       throw new Error(`Local AI Q&A failed (${res.status})`);
     }
-    const data = (await res.json()) as {
+    const buf = await readResponseBufferWithLimit(res, MAX_AI_RESPONSE_BYTES);
+    const data = JSON.parse(buf.toString('utf8')) as {
       choices?: { message?: { content?: string } }[];
       message?: { content?: string };
     };
@@ -168,7 +191,7 @@ export class LocalAIProvider implements AIProvider {
       provenance: 'local-ai',
       isAiGenerated: true,
       providerLabel: `Local Open-Source Model (${this.modelName})`,
-      answer,
+      answer: answer.slice(0, 4000),
       citations: relevant.map((c, idx) => ({
         sourceRef: c.sourceRef,
         excerpt: c.text.slice(0, 200),

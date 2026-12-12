@@ -624,9 +624,12 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
         v.meaningUr,
       ]),
     ];
-    const csv = rows
-      .map((r) => r.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(','))
-      .join('\n');
+    const escapeCsvCell = (raw: unknown): string => {
+      const str = String(raw ?? '');
+      const neutralized = /^[\t\r ]*[=+\-@]/.test(str) ? `'${str}` : str;
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    };
+    const csv = rows.map((r) => r.map(escapeCsvCell).join(',')).join('\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1533,14 +1536,14 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                               <button
                                 type="button"
                                 onClick={() => handlePlayAudio(entry.id, entry.audioUrl, entry.word)}
-                                className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                                className={`px-3 py-2 min-w-[162px] justify-center rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-[background-color,box-shadow,transform] duration-150 active:scale-[0.97] ${
                                   isPlaying
-                                    ? 'bg-emerald-600 text-white ring-2 ring-emerald-400 animate-pulse'
-                                    : 'bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100'
+                                    ? 'bg-emerald-600 text-white border-transparent shadow-[0_0_0_2px_rgba(52,211,153,0.9)]'
+                                    : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100'
                                 }`}
                                 title="Play native human audio from Free Dictionary API"
                               >
-                                <Play className="w-3.5 h-3.5" />
+                                <Play className="w-3.5 h-3.5 shrink-0" />
                                 <span>{isPlaying ? 'Playing Audio...' : 'Studio Human Audio'}</span>
                               </button>
                             ) : null}

@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import App, { isDockedDevToolsOpen, isInspectionShortcut } from '../src/App';
+import App from '../src/App';
 import { DashboardView } from '../src/components/DashboardView';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
 import { Footer } from '../src/components/Footer';
@@ -710,87 +710,117 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
     }
   });
 
-  it('blocks context menu & DevTools shortcuts, locks UI when docked DevTools open, and preserves normal interactions', async () => {
-    // Helper coverage for blocked inspection keys vs allowed typing/shortcuts
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'F12' }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'I', ctrlKey: true, shiftKey: true }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'ˆ', code: 'KeyI', metaKey: true, altKey: true }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'j', ctrlKey: true, shiftKey: true }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, shiftKey: true }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'u', ctrlKey: true }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'u', metaKey: true, altKey: true }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))).toBe(true);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 's', metaKey: true }))).toBe(true);
-
-    // Normal typing & Quick Jump / copy remain unaffected
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'a' }))).toBe(false);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true }))).toBe(false);
-    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }))).toBe(false);
-
-    const origOuterW = window.outerWidth;
-    const origOuterH = window.outerHeight;
-    const origInnerW = window.innerWidth;
-    const origInnerH = window.innerHeight;
-
-    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 1024 });
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
-    Object.defineProperty(window, 'outerHeight', { configurable: true, value: 768 });
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 768 });
-    expect(isDockedDevToolsOpen()).toBe(false);
+  it('allows normal browser inspection/right-click and safely escapes XSS-like strings in learner & vocabulary UI', async () => {
+    const xssPayload = '<img src=x onerror=alert(1)>';
+    const def = createDefaultState();
+    def.profile.onboardingCompleted = true;
+    def.profile.name = xssPayload;
 
     const { unmount } = render(<App />);
 
-    // Wait for initial hydration tick
-    await screen.findByTestId('app-protection-wrapper');
+    // Wait for main app hydration; context menu & F12 must NOT be blocked
+    await screen.findByText(/Quick Jump/i).catch(() => null);
 
-    // Context menu blocked globally
     const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
     document.dispatchEvent(ctxEvent);
-    expect(ctxEvent.defaultPrevented).toBe(true);
+    expect(ctxEvent.defaultPrevented).toBe(false);
 
-    // F12 prevented globally
     const f12Event = new KeyboardEvent('keydown', { key: 'F12', bubbles: true, cancelable: true });
     window.dispatchEvent(f12Event);
-    expect(f12Event.defaultPrevented).toBe(true);
-
-    // Normal 'a' key NOT prevented
-    const normalKeyEvent = new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true });
-    window.dispatchEvent(normalKeyEvent);
-    expect(normalKeyEvent.defaultPrevented).toBe(false);
-
-    // Simulate docked DevTools opening horizontally (> 160px diff)
-    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 1400 });
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 });
-    act(() => {
-      window.dispatchEvent(new Event('resize'));
-    });
-
-    expect(
-      screen.getByText(/Inspection & Developer Tools are disabled for this application/i)
-    ).toBeInTheDocument();
-    expect(screen.getByTestId('app-protection-wrapper').className).toContain('blur-md');
-
-    // Simulate closing DevTools -> lock overlay disappears
-    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 1000 });
-    act(() => {
-      window.dispatchEvent(new Event('resize'));
-    });
+    expect(f12Event.defaultPrevented).toBe(false);
 
     expect(
       screen.queryByText(/Inspection & Developer Tools are disabled for this application/i)
     ).not.toBeInTheDocument();
-    expect(screen.getByTestId('app-protection-wrapper').className).not.toContain('blur-md');
-
-    // Unmount cleans up event listeners (no memory leak or lingering prevention)
     unmount();
-    const afterUnmountCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
-    document.dispatchEvent(afterUnmountCtx);
-    expect(afterUnmountCtx.defaultPrevented).toBe(false);
 
-    Object.defineProperty(window, 'outerWidth', { configurable: true, value: origOuterW });
-    Object.defineProperty(window, 'outerHeight', { configurable: true, value: origOuterH });
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerW });
-    Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerH });
+    // XSS payload in Dashboard / Vocabulary search renders safely as plain text with zero injected img/script DOM elements
+    render(
+      <DashboardView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        dailyStats={[]}
+        customPacks={[]}
+        onNavigate={vi.fn()}
+      />
+    );
+    expect(screen.getByText(new RegExp(xssPayload.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))).toBeInTheDocument();
+    expect(document.querySelector('img[src="x"]')).toBeNull();
+  });
+
+  it('keeps German pronunciation layout static during audio playback (zero CLS) and blocks unsafe audio URLs', () => {
+    const def = createDefaultState();
+    def.profile.activeLanguageId = 'de';
+
+    const origAudio = globalThis.Audio;
+    const origSynth = window.speechSynthesis;
+    const attemptedAudioUrls: string[] = [];
+
+    globalThis.Audio = class {
+      src: string;
+      playbackRate = 1;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.src = url;
+        attemptedAudioUrls.push(url);
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {}
+    } as unknown as typeof Audio;
+
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: {
+        cancel: vi.fn(),
+        speak: vi.fn(),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        getVoices: () => [],
+      },
+    });
+
+    try {
+      render(
+        <LearnWorkspace
+          profile={def.profile}
+          initialSubTab="alphabet"
+          onCompleteLesson={vi.fn()}
+          onRecordMistake={vi.fn()}
+          onSaveDifficultWord={vi.fn()}
+          onLogStudyMinutes={vi.fn()}
+        />
+      );
+
+      // Pause/Resume/Stop controls are pre-mounted with reserved space & opacity-0 before audio starts
+      const pauseBtn = screen.getByTitle('Pause TTS');
+      const transportWrapper = pauseBtn.parentElement!;
+      expect(transportWrapper.className).toContain('min-w-[92px]');
+      expect(transportWrapper.className).toContain('opacity-0');
+      expect(transportWrapper.className).toContain('invisible');
+
+      // Tap a German pronunciation card -> transport wrapper becomes visible without changing container size
+      const umlautBtn = screen.getAllByRole('button', { name: /Umlaut/i })[0];
+      expect(umlautBtn.className).toContain('min-h-[78px]');
+      fireEvent.click(umlautBtn);
+
+      expect(transportWrapper.className).toContain('opacity-100');
+      expect(transportWrapper.className).toContain('visible');
+      expect(umlautBtn.className).toContain('ring-2');
+
+      // Unsafe javascript: audioUrl is blocked by speechEngine and never passed to Audio()
+      speakText('Hallo', 'de-DE', { audioUrl: 'javascript:alert(1)' });
+      expect(attemptedAudioUrls.some((u) => u.startsWith('javascript:'))).toBe(false);
+    } finally {
+      globalThis.Audio = origAudio;
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: origSynth,
+      });
+    }
   });
 });
 

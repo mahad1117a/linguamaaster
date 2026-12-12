@@ -121,10 +121,28 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
   const [asking, setAsking] = useState(false);
   const [qaHistory, setQaHistory] = useState<{ q: string; res: DocumentAskOutput }[]>([]);
 
+  const [csrfToken, setCsrfToken] = useState<string>('');
+
+  const refreshSession = async (): Promise<string> => {
+    const resp = await fetch('/api/session', { credentials: 'same-origin' });
+    if (!resp.ok) throw new Error('Session unavailable');
+    const data = (await resp.json()) as { csrfToken?: string };
+    const token = data.csrfToken || resp.headers.get('X-CSRF-Token') || '';
+    setCsrfToken(token);
+    return token;
+  };
+
+  const ensureCsrfToken = async (): Promise<string> => {
+    if (csrfToken) return csrfToken;
+    return refreshSession();
+  };
+
   const checkProviderStatus = () => {
-    fetch('/api/ai/status')
+    fetch('/api/ai/status', { credentials: 'same-origin' })
       .then((r) => {
         if (!r.ok) throw new Error('Server unreachable');
+        const headerToken = r.headers.get('X-CSRF-Token');
+        if (headerToken) setCsrfToken(headerToken);
         return r.json();
       })
       .then((data: { providers?: ProviderAvailability[]; activeDefault?: 'rule-based' | 'local-ai' }) => {
@@ -145,16 +163,34 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
     setUploading(true);
     setErrorMsg(null);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('targetLanguage', lang.englishName);
-      formData.append('provider', selectedProvider);
-      formData.append('externalTransferConfirmed', String(externalConfirmed));
+      let token = await ensureCsrfToken();
 
-      const res = await fetch('/api/documents/analyze', {
+      const buildFormData = () => {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('targetLanguage', lang.englishName);
+        fd.append('provider', selectedProvider);
+        fd.append('externalTransferConfirmed', String(externalConfirmed));
+        return fd;
+      };
+
+      let res = await fetch('/api/documents/analyze', {
         method: 'POST',
-        body: formData,
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': token },
+        body: buildFormData(),
       });
+
+      if (res.status === 401 || res.status === 403) {
+        token = await refreshSession();
+        res = await fetch('/api/documents/analyze', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'X-CSRF-Token': token },
+          body: buildFormData(),
+        });
+      }
+
       const data = await res.json().catch(() => null);
       if (!res.ok || !data) {
         throw new Error(data?.error || 'Failed to analyze document.');
@@ -194,8 +230,11 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
   const handleDeleteDocument = async () => {
     if (!extractedDoc) return;
     try {
+      const token = await ensureCsrfToken();
       await fetch(`/api/documents/${encodeURIComponent(extractedDoc.metadata.id)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': token },
       });
     } catch {
       // Clear locally regardless
@@ -214,18 +253,42 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
     setErrorMsg(null);
     try {
       const providerInfo = providers.find((p) => p.kind === selectedProvider);
-      const res = await fetch('/api/documents/ask', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documentId: extractedDoc.metadata.id,
-          question: currentQ,
-          targetLanguage: lang.englishName,
-          provider: selectedProvider,
-          externalTransferConfirmed: Boolean(providerInfo?.requiresExternalTransfer),
-          fallbackDocument: extractedDoc,
-        }),
+      let token = await ensureCsrfToken();
+      const payload = JSON.stringify({
+        documentId: extractedDoc.metadata.id,
+        question: currentQ,
+        targetLanguage: lang.englishName,
+        provider: selectedProvider,
+        externalTransferConfirmed: Boolean(providerInfo?.requiresExternalTransfer),
+        fallbackDocument: extractedDoc,
       });
+
+      let res = await fetch('/api/documents/ask', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': token,
+        },
+        body: payload,
+      });
+
+      if (res.status === 401 || res.status === 403) {
+        const errBody = (await res.clone().json().catch(() => null)) as { code?: string } | null;
+        if (errBody?.code === 'SESSION_REQUIRED' || errBody?.code === 'CSRF_INVALID') {
+          token = await refreshSession();
+          res = await fetch('/api/documents/ask', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRF-Token': token,
+            },
+            body: payload,
+          });
+        }
+      }
+
       const data = await res.json().catch(() => null);
       if (!res.ok || !data) throw new Error(data?.error || 'Question failed.');
       setQaHistory((prev) => [{ q: currentQ, res: data }, ...prev]);

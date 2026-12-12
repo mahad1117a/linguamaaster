@@ -328,13 +328,26 @@ function speakWithBrowserSynthesis(
   }
 }
 
+function isSafeAudioUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/api/tts?')) return true;
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+    const parsed = new URL(trimmed, base);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function playAudioStream(
   url: string,
   rate: number,
   onSuccessEnd: (() => void) | undefined,
   onFallback: () => void
 ): boolean {
-  if (typeof Audio === 'undefined') {
+  if (typeof Audio === 'undefined' || !isSafeAudioUrl(url)) {
     onFallback();
     return false;
   }

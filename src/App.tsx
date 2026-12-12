@@ -12,7 +12,6 @@ import {
   Play,
   RotateCcw,
   Search,
-  ShieldAlert,
   Sun,
   Target,
   Timer,
@@ -74,56 +73,6 @@ const ProfileAndExportView = lazy(() =>
 
 type MainTab = 'home' | 'learn' | 'vocabulary' | 'practice' | 'documents' | 'profile';
 
-const DEVTOOLS_DIMENSION_THRESHOLD = 160;
-
-export function isInspectionShortcut(e: KeyboardEvent): boolean {
-  const key = (e.key ?? '').toLowerCase();
-  const code = e.code ?? '';
-  const matchesKey = (letter: string) => key === letter || code === `Key${letter.toUpperCase()}`;
-
-  if (key === 'f12' || code === 'F12') {
-    return true;
-  }
-
-  // Ctrl+Shift+I/J/C (Windows/Linux) or Cmd+Option+I/J/C (macOS)
-  if (
-    ((e.ctrlKey && e.shiftKey) || (e.metaKey && (e.altKey || e.shiftKey))) &&
-    (matchesKey('i') || matchesKey('j') || matchesKey('c'))
-  ) {
-    return true;
-  }
-
-  // Ctrl+U / Cmd+Option+U (View Source)
-  if ((e.ctrlKey && !e.altKey && matchesKey('u')) || (e.metaKey && e.altKey && matchesKey('u'))) {
-    return true;
-  }
-
-  // Ctrl+S / Cmd+S (Save Page)
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && matchesKey('s')) {
-    return true;
-  }
-
-  return false;
-}
-
-export function isDockedDevToolsOpen(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    if (window.self !== window.top) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-  if (window.outerWidth <= 0 || window.outerHeight <= 0) {
-    return false;
-  }
-  return (
-    window.outerWidth - window.innerWidth > DEVTOOLS_DIMENSION_THRESHOLD ||
-    window.outerHeight - window.innerHeight > DEVTOOLS_DIMENSION_THRESHOLD
-  );
-}
-
 export default function App() {
   const [state, setState] = useState<PersistedAcademyState>(() => createDefaultState());
   const [hydrated, setHydrated] = useState(false);
@@ -139,7 +88,6 @@ export default function App() {
     'all' | 'placement' | 'vocab-drill' | 'vocab-match' | CEFRLevel
   >('all');
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
-  const [devToolsOpen, setDevToolsOpen] = useState<boolean>(() => isDockedDevToolsOpen());
 
   // Built-in 15-minute Focus Study Timer
   const [focusSecondsLeft, setFocusSecondsLeft] = useState(15 * 60);
@@ -147,36 +95,6 @@ export default function App() {
 
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, install } = usePWAInstall();
-
-  useEffect(() => {
-    const onContextMenu = (e: MouseEvent) => {
-      e.preventDefault();
-    };
-
-    const onSecurityKeyDown = (e: KeyboardEvent) => {
-      if (isInspectionShortcut(e)) {
-        e.preventDefault();
-      }
-    };
-
-    const checkDevTools = () => {
-      const detected = isDockedDevToolsOpen();
-      setDevToolsOpen((prev) => (prev === detected ? prev : detected));
-    };
-
-    checkDevTools();
-    document.addEventListener('contextmenu', onContextMenu);
-    window.addEventListener('keydown', onSecurityKeyDown, true);
-    window.addEventListener('resize', checkDevTools);
-    const intervalId = window.setInterval(checkDevTools, 1000);
-
-    return () => {
-      document.removeEventListener('contextmenu', onContextMenu);
-      window.removeEventListener('keydown', onSecurityKeyDown, true);
-      window.removeEventListener('resize', checkDevTools);
-      window.clearInterval(intervalId);
-    };
-  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1029,41 +947,5 @@ export default function App() {
     </div>
   );
 
-  return (
-    <>
-      <div
-        data-testid="app-protection-wrapper"
-        className={
-          devToolsOpen
-            ? 'blur-md pointer-events-none select-none opacity-15 transition-all duration-150'
-            : undefined
-        }
-        aria-hidden={devToolsOpen || undefined}
-      >
-        {appContent}
-      </div>
-
-      {devToolsOpen && (
-        <div
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="security-lock-title"
-          className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/90 backdrop-blur-md p-6 text-white select-none"
-        >
-          <div className="max-w-md w-full rounded-2xl border border-rose-500/30 bg-slate-900/95 p-7 shadow-2xl text-center space-y-4">
-            <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
-              <ShieldAlert className="w-7 h-7" />
-            </div>
-            <h1 id="security-lock-title" className="text-lg font-semibold tracking-tight text-white">
-              Inspection &amp; Developer Tools are disabled for this application
-            </h1>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              Close browser Developer Tools or exit inspection mode to continue using
-              LinguaMaster.
-            </p>
-          </div>
-        </div>
-      )}
-    </>
-  );
+  return appContent;
 }

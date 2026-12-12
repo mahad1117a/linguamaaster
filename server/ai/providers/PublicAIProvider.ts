@@ -10,6 +10,13 @@ import {
   buildDocumentQuestionPrompt,
 } from '../prompts/documentPrompts.ts';
 import { validateAIAnalysisPayload } from '../validators/responseValidator.ts';
+import {
+  assertSafeOutboundUrl,
+  readResponseBufferWithLimit,
+  safeFetch,
+} from '../../security/ssrfGuard.ts';
+
+const MAX_AI_RESPONSE_BYTES = 1024 * 1024;
 
 export class PublicAIProvider implements AIProvider {
   readonly kind = 'public-ai' as const;
@@ -32,6 +39,14 @@ export class PublicAIProvider implements AIProvider {
     const cutoff = Date.now() - 60_000;
     this.requestTimestamps = this.requestTimestamps.filter((ts) => ts > cutoff);
     return this.requestTimestamps.length < this.maxRequestsPerMinute;
+  }
+
+  private get urlPolicy() {
+    return {
+      allowHttp: false,
+      allowLoopback: false,
+      allowPrivateNetwork: false,
+    };
   }
 
   async checkAvailability(): Promise<ProviderAvailability> {
@@ -63,18 +78,7 @@ export class PublicAIProvider implements AIProvider {
     }
 
     try {
-      const url = new URL(this.endpoint);
-      if (url.protocol !== 'https:') {
-        return {
-          kind: this.kind,
-          name: this.name,
-          available: false,
-          requiresExternalTransfer: true,
-          requiresApiKey: false,
-          capabilities: [],
-          reason: 'Public AI endpoint must use HTTPS.',
-        };
-      }
+      await assertSafeOutboundUrl(this.endpoint, { ...this.urlPolicy, skipDnsLookup: true });
       return {
         kind: this.kind,
         name: this.name,
@@ -82,7 +86,8 @@ export class PublicAIProvider implements AIProvider {
         requiresExternalTransfer: true,
         requiresApiKey: false,
         capabilities: ['summarize', 'keywords', 'flashcards', 'exercises', 'qa'],
-        reason: 'External keyless public endpoint configured; explicit user confirmation required before sending document text.',
+        reason:
+          'External keyless public endpoint configured; explicit user confirmation required before sending document text.',
         rateLimitNote: 'Max 6 requests/minute.',
       };
     } catch {
@@ -93,7 +98,7 @@ export class PublicAIProvider implements AIProvider {
         requiresExternalTransfer: true,
         requiresApiKey: false,
         capabilities: [],
-        reason: 'Invalid PUBLIC_AI_URL configuration.',
+        reason: 'PUBLIC_AI_URL must be a safe public HTTPS destination.',
       };
     }
   }
@@ -116,21 +121,25 @@ export class PublicAIProvider implements AIProvider {
       doc.chunks
     );
 
-    const res = await fetch(this.endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(10000),
-      body: JSON.stringify({
-        model: this.modelName,
-        messages: [{ role: 'user', content: prompt }],
-      }),
-    });
+    const res = await safeFetch(
+      this.endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.modelName,
+          messages: [{ role: 'user', content: prompt }],
+        }),
+      },
+      { ...this.urlPolicy, timeoutMs: 10000 }
+    );
 
     if (!res.ok) {
       throw new Error(`Public AI endpoint returned HTTP ${res.status}`);
     }
 
-    const data = (await res.json()) as {
+    const buf = await readResponseBufferWithLimit(res, MAX_AI_RESPONSE_BYTES);
+    const data = JSON.parse(buf.toString('utf8')) as {
       choices?: { message?: { content?: string } }[];
       text?: string;
     };
@@ -170,21 +179,25 @@ export class PublicAIProvider implements AIProvider {
 
     const prompt = buildDocumentQuestionPrompt(doc.metadata.fileName, question, relevant);
 
-    const res = await fetch(this.endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(10000),
-      body: JSON.stringify({
-        model: this.modelName,
-        messages: [{ role: 'user', content: prompt }],
-      }),
-    });
+    const res = await safeFetch(
+      this.endpoint,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.modelName,
+          messages: [{ role: 'user', content: prompt }],
+        }),
+      },
+      { ...this.urlPolicy, timeoutMs: 10000 }
+    );
 
     if (!res.ok) {
       throw new Error(`Public AI Q&A returned HTTP ${res.status}`);
     }
 
-    const data = (await res.json()) as {
+    const buf = await readResponseBufferWithLimit(res, MAX_AI_RESPONSE_BYTES);
+    const data = JSON.parse(buf.toString('utf8')) as {
       choices?: { message?: { content?: string } }[];
       text?: string;
     };
@@ -197,7 +210,7 @@ export class PublicAIProvider implements AIProvider {
       provenance: 'public-ai',
       isAiGenerated: true,
       providerLabel: 'External Keyless Public AI',
-      answer,
+      answer: answer.slice(0, 4000),
       citations: relevant.map((c, idx) => ({
         sourceRef: c.sourceRef,
         excerpt: c.text.slice(0, 200),

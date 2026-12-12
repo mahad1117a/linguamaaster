@@ -1,0 +1,432 @@
+# LINGUAMASTER SECURITY V6
+## Complete Security Audit, Vulnerability Fixes, Public API Protection, Code Optimization & Production Readiness
+
+Project: LinguaMaster
+GitHub Repository: https://github.com/mahad1117a/linguamaaster.git
+Website: https://linguamaaster.ai.studio/
+Technology: React, TypeScript, Vite, Express, Node.js, IndexedDB
+Development Environment: Google AI Studio
+
+---
+
+# 1. YOUR ROLE
+Act as a senior cybersecurity engineer, full-stack developer, application security auditor, backend security specialist, API security engineer, database security engineer, software architect, quality assurance engineer, and performance optimization specialist.
+
+Inspect, secure, repair, optimize, and improve the existing LinguaMaster application. This is an existing application, not a new project. Inspect actual source code before making modifications. Do not generate a replacement application, remove existing features, unnecessarily change architecture, or break the frontend, backend, database, public APIs, external services, offline functionality, or Android compatibility.
+
+# 2. FIRST: INSPECT THE COMPLETE PROJECT
+Inspect:
+- Complete repository structure.
+- package.json and bun.lock.
+- TypeScript and Vite configuration.
+- Express server and all API routes.
+- Frontend components.
+- All AI and public API integrations.
+- Document processing and file uploads.
+- IndexedDB, service worker and PWA configuration.
+- Authentication, sessions and environment variables.
+- Existing tests and deployment configuration.
+
+Identify every existing feature and its dependencies. Prepare an implementation plan. For every finding, identify the actual affected file and function. Verify issues against source code and configuration; do not assume every scanner warning is exploitable.
+
+# 3. PRESERVE EXISTING FEATURES
+Do not remove, disable, or replace working features.
+
+Preserve:
+- German and all currently supported languages.
+- A1, A2, B1 and B2 levels.
+- Vocabulary, categories, der/die/das, grammar and sentence examples.
+- English and Urdu explanations.
+- Pronunciation, audio, text-to-speech and speech recognition where supported.
+- Practice modes, quizzes and SM-2 spaced repetition.
+- Learning progress, bookmarks and mistake tracking.
+- Document Lab and existing PDF, DOCX, PPTX and XLSX processing.
+- Document extraction, analysis and question-answering.
+- Existing AI integrations.
+- React, Vite, TypeScript, Express and Node.js architecture.
+- IndexedDB, PWA, service worker and offline functionality.
+- Existing navigation, UI, Android compatibility, export and backup features.
+
+Repair broken features rather than deleting them.
+
+# 4. FIX IDENTIFIED SECURITY WEAKNESSES
+
+## 4.1 SheetJS / XLSX
+The previous source review identified XLSX 0.18.5 in the dependency configuration and known prototype-pollution and ReDoS concerns.
+
+- Verify the actual installed package, source and security status.
+- Use a verified security-patched distribution.
+- Do not assume a higher npm version is automatically patched.
+- Align package.json and lockfile.
+- Preserve spreadsheet import.
+- Validate workbook structures and protect against resource exhaustion.
+- Add regression tests.
+
+## 4.2 Multer dependency mismatch
+The previous review identified a mismatch between Multer 1.x in package.json and Multer 2.x in bun.lock.
+
+- Inspect actual resolution.
+- Select a maintained, patched version.
+- Align package.json and bun.lock.
+- Check compatibility.
+- Test uploads.
+- Enforce file-size and file-count limits.
+- Handle malformed uploads safely.
+
+Do not blindly update dependencies.
+
+## 4.3 Document ownership and authorization
+Inspect:
+- POST /api/documents/analyze
+- POST /api/documents/ask
+- DELETE /api/documents/:id
+
+Implement:
+1. Cryptographically secure session identifiers.
+2. Ownership binding for every uploaded document.
+3. Ownership checks before reading, asking questions about, or deleting documents.
+4. Protection against cross-session access.
+5. Document expiration and automatic cleanup.
+6. Safe errors that do not expose document contents.
+7. Authorization independent of UUID unpredictability.
+
+Preserve anonymous use if the app is anonymous. Do not require registration unless necessary. Use HttpOnly, Secure-in-HTTPS, SameSite cookies and CSRF protection where appropriate.
+
+## 4.4 fallbackDocument validation
+Inspect /api/documents/ask. Strictly validate document ID, filename, type, metadata, chunk count and content, chunk identifiers, source references, lengths, total payload size and nested structure.
+
+Reject malformed objects, invalid references, unexpected types, oversized documents, excessive chunks and invalid metadata. Use a compatible schema validator. Never trust client-provided document structures.
+
+# 5. API SECURITY AND RATE LIMITING
+Inspect every backend route, including:
+- /api/documents/analyze
+- /api/documents/ask
+- /api/tts
+- /api/vocab/lookup
+- /api/vocab/translate-sentence
+- /api/public-apis/ping
+- /api/vocab/countries
+- Every other discovered endpoint.
+
+Implement suitable limits:
+- Different limits for expensive and inexpensive routes.
+- Per-session and/or per-IP protection as appropriate.
+- HTTP 429 and Retry-After.
+- Expiration and cleanup of limiter entries.
+- Protection against memory exhaustion.
+- Request body limits and timeouts.
+- Concurrency limits for expensive processing.
+
+Use a shared store for multiple server instances. Do not permit unlimited expensive AI or document operations.
+
+# 6. PUBLIC API PRESERVATION AND SECURITY
+IMPORTANT: LinguaMaster already uses public APIs and external services. Do not remove, disable, replace, or unnecessarily restrict any existing working public API. Public API usage is an intended feature.
+
+Inventory every existing API:
+- Name and provider.
+- Purpose and endpoint/domain.
+- Frontend or backend usage.
+- Authentication requirements.
+- Data sent and received.
+- Features depending on it.
+- Failure behavior.
+
+Preserve legitimate integrations.
+
+Add:
+1. Request timeouts.
+2. Safe error handling.
+3. Response schema validation.
+4. Response size limits.
+5. Rate limiting.
+6. Caching where appropriate.
+7. Controlled retries with backoff.
+8. Fallback behavior.
+9. Secure API-key handling.
+10. Trusted destination validation.
+11. Safe rendering of returned content.
+12. Malformed-response protection.
+
+Never expose private API keys in frontend JavaScript, local storage, IndexedDB, public GitHub files or public configuration. Keep secrets on the backend.
+
+Do not send personal documents, learning records or sensitive data to external APIs without appropriate user action and disclosure.
+
+If an API becomes unavailable, show a useful error, use cache or an existing alternative where appropriate, preserve unrelated features and do not crash the application or silently remove the integration.
+
+Do not block legitimate API providers with overly restrictive CSP or SSRF rules. Configure trusted destinations based on the actual integrations.
+
+Create API_INTEGRATION_REPORT.md with API name, provider, purpose, domain, endpoint, feature, authentication, data transmitted/received, protections, test results and limitations. Test every existing integration after changes.
+
+# 7. SECURITY HEADERS
+Inspect existing Express headers. Use Helmet or equivalent, configured carefully:
+- Content-Security-Policy.
+- Strict-Transport-Security in HTTPS production.
+- X-Content-Type-Options.
+- Referrer-Policy.
+- Permissions-Policy.
+- frame-ancestors.
+- Appropriate cross-origin policies.
+
+The app may be embedded in Google AI Studio or another trusted environment. Do not break legitimate embedding. Allow explicitly trusted origins. Avoid unsafe-inline and unsafe-eval where possible; document and minimize exceptions. Do not break audio, speech recognition, APIs or app loading.
+
+# 8. CORS AND CSRF
+- Explicitly trusted frontend origins.
+- No wildcard origin with credentials.
+- Correct preflight handling.
+- Appropriate cookie settings.
+- CSRF protection for cookie-authenticated state-changing requests.
+- Content-type validation.
+- Authorization independent of CORS.
+
+CORS is not authentication. Requests without an Origin header are not automatically authorized.
+
+# 9. ENVIRONMENT VARIABLES AND SECRETS
+Ensure .gitignore contains:
+.env
+.env.*
+!.env.example
+
+Never commit API keys, passwords, database credentials, session secrets, cloud credentials or private tokens.
+
+- Keep .env.example placeholders only.
+- Validate environment variables at startup.
+- Keep private secrets on the server.
+- Never expose private credentials through VITE_* variables.
+- Inspect Git history for exposed secrets.
+- Recommend rotation if any were exposed.
+- Never print secrets in logs.
+
+Do not invent credentials or add unnecessary paid API requirements.
+
+# 10. FILE UPLOAD AND DOCUMENT PROCESSING
+Preserve existing formats. Implement:
+- Extension, MIME and file-signature validation.
+- Filename sanitization.
+- File-size and file-count limits.
+- Page-count limits.
+- Archive-entry and decompressed-size limits.
+- ZIP expansion protection.
+- Processing time and memory limits.
+- Safe temporary storage and cleanup.
+
+For PDF, limit pages and extraction time; handle malformed/encrypted files safely and prevent resource exhaustion.
+
+For DOCX, PPTX and XLSX, inspect archive structures, limit decompressed size, reject suspicious structures, prevent ZIP bombs and handle malformed XML safely.
+
+Never execute uploaded content.
+
+# 11. SSRF PROTECTION
+Inspect LOCAL_AI_URL, PUBLIC_AI_URL and all configurable outbound service URLs.
+
+Prevent unauthorized requests to localhost, private IP ranges, cloud metadata endpoints, internal administrative services, unexpected protocols and untrusted redirect destinations.
+
+Use URL validation, DNS/IP checks and redirect restrictions as appropriate. Preserve legitimate configured AI providers and local AI integrations.
+
+# 12. FRONTEND SECURITY
+Inspect src/App.tsx and all frontend files.
+
+Remove ineffective browser-inspection blocking:
+- F12 blocking.
+- Ctrl+Shift+I/J blocking.
+- Ctrl+U blocking.
+- Right-click blocking.
+- DevTools window-size detection.
+
+These do not protect source code.
+
+Instead keep sensitive logic on the server, never expose private keys, safely render user content, prevent DOM XSS, avoid unsafe HTML injection, sanitize untrusted content where appropriate, validate API responses and handle malformed data safely.
+
+Preserve the current interface and learning experience.
+
+# 13. INDEXEDDB AND BACKUP SECURITY
+Implement strict backup schema validation, import size limits, safe parsing, version validation, malformed-record rejection, safe handling of unexpected fields, migration checks and corruption recovery.
+
+Preserve vocabulary, progress, bookmarks, mistakes, SM-2 schedules and preferences. Never delete user data during upgrades. Provide safe migration and recovery.
+
+# 14. SERVICE WORKER AND PWA
+Verify cache versioning, invalidation, safe updates, no caching of sensitive API responses or private document contents, correct offline fallback and obsolete-cache cleanup. Preserve offline learning.
+
+# 15. LOGGING AND ERROR HANDLING
+Never log API keys, passwords, session tokens, full document contents or sensitive personal data.
+
+Add request IDs, safe error categories, production/development separation and appropriate exception handling. Provide useful debugging information without leaking secrets. Never return production stack traces.
+
+# 16. DEPENDENCY AND SUPPLY-CHAIN SECURITY
+Audit every dependency for vulnerabilities, lockfile consistency, abandonment, package source, unused packages and install scripts.
+
+Use the existing package manager. Do not blindly upgrade everything. Update in controlled stages and test after each major change.
+
+Create a report with package, installed version, vulnerability, severity, fixed version or safe alternative, compatibility impact and test result.
+
+# 17. AUTOMATED SECURITY TESTING
+
+Inspect existing tests and add missing tests.
+
+## Document ownership
+- Session A uploads and accesses its own document.
+- Session B cannot access or delete Session A's document.
+- Expired documents cannot be accessed.
+
+## File validation
+- Valid PDF, DOCX, PPTX and XLSX.
+- Invalid signature and fake extension.
+- Oversized file.
+- Malformed archive.
+- ZIP expansion simulation.
+- Excessive page count.
+- Malformed fallbackDocument.
+
+## API protection
+- Excessive analysis, question, TTS and vocabulary requests.
+- Rate-limit expiration.
+- Invalid content types.
+- Oversized payloads.
+- Malformed API responses.
+
+## Frontend protection
+- XSS payload handling.
+- Malformed vocabulary data.
+- Malformed document previews.
+- Invalid backup imports.
+- Unexpected API responses.
+
+## Public API regression
+For every existing API, verify request/response formats, timeout handling, error handling, fallback behavior, feature functionality and that private credentials are not exposed.
+
+Use mocks where appropriate and safe live integration checks where permitted.
+
+# 18. FULL APPLICATION REGRESSION TESTING
+Verify:
+- Startup and navigation.
+- Language selection.
+- A1, A2, B1 and B2.
+- Vocabulary and grammar.
+- Der/die/das.
+- Urdu and English explanations.
+- Audio and pronunciation.
+- TTS and speech recognition.
+- Quizzes and practice.
+- SM-2 scheduling.
+- Bookmarks and learning progress.
+- IndexedDB.
+- Document Lab.
+- PDF, DOCX, PPTX and XLSX extraction.
+- Document analysis and questions.
+- External AI and public APIs.
+- Offline mode and PWA installation.
+- Android compatibility.
+- Backup and restore.
+
+No existing working feature should be sacrificed for security improvements.
+
+# 19. BUILD AND QUALITY CHECKS
+Run the actual scripts in package.json:
+- Dependency installation.
+- TypeScript checking.
+- Linting.
+- Unit tests.
+- Integration tests.
+- Security regression tests.
+- Production build.
+
+Fix errors caused by your changes. Do not disable tests, suppress TypeScript errors unnecessarily, remove features to bypass errors, fake test output or claim an unexecuted test passed.
+
+If a test cannot run because a service is unavailable, explain the limitation.
+
+# 20. PERFORMANCE AND STABILITY
+Improve React re-renders, memory leaks, unhandled promises, API timeouts, document-processing performance, excessive memory consumption, resource cleanup, duplicate code, type safety, input validation and error recovery.
+
+Keep the code maintainable. Do not over-engineer.
+
+# 21. SECURITY DOCUMENTATION
+Create or update SECURITY.md covering architecture, sessions, document ownership, rate limiting, CORS, CSRF, CSP, file validation, SSRF, secret management, dependencies, error handling and vulnerability reporting.
+
+Also create:
+1. SECURITY_AUDIT_REPORT.md
+2. API_INTEGRATION_REPORT.md
+3. DEPENDENCY_AUDIT_REPORT.md
+4. TEST_RESULTS.md
+5. DEPLOYMENT_SECURITY_CHECKLIST.md
+
+# 22. FINAL SECURITY AUDIT REPORT
+Classify findings as Critical, High, Medium, Low or Informational.
+
+For every finding include:
+1. Vulnerability name.
+2. Affected file.
+3. Affected function or endpoint.
+4. Explanation.
+5. Whether confirmed in source.
+6. Whether deployment-dependent.
+7. Fix implemented.
+8. Test performed.
+9. Test result.
+10. Remaining risk.
+
+Distinguish confirmed issues from potential and configuration-dependent risks. Do not claim a live penetration test unless it was actually performed.
+
+# 23. DEVELOPMENT RULES
+- Do not delete existing features.
+- Do not replace the whole application.
+- Do not remove public APIs.
+- Do not disable legitimate external integrations.
+- Do not hardcode API keys.
+- Do not add unnecessary paid APIs.
+- Do not break offline functionality.
+- Do not destroy IndexedDB data.
+- Do not break Android compatibility.
+- Do not change the application name.
+- Do not remove learning content.
+- Do not make unnecessary UI redesigns.
+- Do not disable security checks.
+- Do not fake test results.
+- Do not claim production security without production verification.
+
+If a security fix risks breaking a feature, find a compatible solution and explain the trade-off.
+
+# 24. IMPLEMENTATION WORKFLOW
+
+Phase 1: Inspect the complete repository, features, APIs and security weaknesses.
+
+Phase 2: Create a prioritized plan of confirmed issues and recommended fixes.
+
+Phase 3: Resolve vulnerable packages and lockfile inconsistencies.
+
+Phase 4: Fix backend sessions, ownership, authorization, validation, rate limiting, SSRF, CORS and CSRF.
+
+Phase 5: Secure external APIs while preserving their functionality.
+
+Phase 6: Harden uploads, parsing, extraction and document storage.
+
+Phase 7: Fix frontend security, backup validation and service-worker issues.
+
+Phase 8: Run security and feature regression tests.
+
+Phase 9: Run TypeScript checks, linting, tests and production build.
+
+Phase 10: Produce reports and deployment instructions.
+
+Do not stop after producing a plan. Implement actual code changes wherever repository editing is available. If editing is unavailable, provide exact file-by-file patches and identify what remains to be applied.
+
+# 25. FINAL OBJECTIVE
+
+Upgrade LinguaMaster into a significantly more secure, reliable and maintainable application without changing its identity or removing functionality.
+
+The final application must:
+- Protect document access and sessions.
+- Validate all untrusted input.
+- Secure API endpoints.
+- Preserve all public API integrations.
+- Protect API credentials.
+- Handle external API failures safely.
+- Prevent common web vulnerabilities.
+- Process documents safely.
+- Preserve user learning data.
+- Maintain offline functionality.
+- Remain Android-compatible.
+- Pass available automated tests.
+- Build successfully.
+
+No application can be guaranteed 100% unhackable. The objective is defense in depth, reduced attack surface, secure implementation, proper testing and continuous maintenance.
+
+**START BY INSPECTING THE ACTUAL REPOSITORY. THEN IMPLEMENT THE FIXES IN THE EXISTING APPLICATION. DO NOT JUST WRITE A SECURITY REPORT.**

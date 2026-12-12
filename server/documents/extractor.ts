@@ -1,7 +1,14 @@
-import JSZip from 'jszip';
-import * as XLSX from 'xlsx';
 import crypto from 'node:crypto';
+import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import type { DocumentChunk, DocumentMetadata, ExtractedDocument } from '../ai/AIProvider.ts';
+
+const MAX_PDF_PAGES = 120;
+const MAX_ARCHIVE_ENTRIES = 600;
+const MAX_DECOMPRESSED_XML_BYTES = 25 * 1024 * 1024;
+const MAX_EXTRACTION_MS = 15_000;
+const MAX_CHUNKS = 250;
+const MAX_ZIP_EXPANSION_RATIO = 120;
 
 function decodeXmlEntities(input: string): string {
   return input
@@ -54,6 +61,7 @@ function chunkTextUnits(
   let index = 0;
 
   for (const unit of units) {
+    if (chunks.length >= MAX_CHUNKS) break;
     const cleaned = cleanExtractedText(unit.text);
     if (!cleaned) continue;
 
@@ -72,6 +80,7 @@ function chunkTextUnits(
     const sentences = cleaned.split(/(?<=[.!?۔\n])\s+/);
     let buffer = '';
     for (const sentence of sentences) {
+      if (chunks.length >= MAX_CHUNKS) break;
       if ((buffer + ' ' + sentence).trim().length > maxChunkChars && buffer.trim().length > 0) {
         const chunkBody = buffer.trim();
         chunks.push({
@@ -87,7 +96,7 @@ function chunkTextUnits(
         buffer = buffer ? `${buffer} ${sentence}` : sentence;
       }
     }
-    if (buffer.trim()) {
+    if (buffer.trim() && chunks.length < MAX_CHUNKS) {
       const chunkBody = buffer.trim();
       chunks.push({
         id: `chunk-${index}`,
@@ -104,7 +113,6 @@ function chunkTextUnits(
 }
 
 function isEncryptedCFBOfficeBuffer(buffer: Buffer): boolean {
-  // OLE2 Compound File Binary signature D0 CF 11 E0 A1 B1 1A E1 is used by encrypted OOXML wrappers
   return (
     buffer.length >= 8 &&
     buffer[0] === 0xd0 &&
@@ -112,6 +120,78 @@ function isEncryptedCFBOfficeBuffer(buffer: Buffer): boolean {
     buffer[2] === 0x11 &&
     buffer[3] === 0xe0
   );
+}
+
+function isSuspiciousZipEntryPath(entryName: string): boolean {
+  if (!entryName || entryName.includes('\u0000')) return true;
+  if (entryName.startsWith('/') || entryName.startsWith('\\')) return true;
+  if (/^[a-zA-Z]:/.test(entryName)) return true;
+  const parts = entryName.split(/[/\\]/);
+  return parts.some((p) => p === '..');
+}
+
+async function validateAndLoadOfficeZip(
+  buffer: Buffer,
+  formatLabel: 'DOCX' | 'XLSX' | 'PPTX'
+): Promise<JSZip> {
+  if (isEncryptedCFBOfficeBuffer(buffer)) {
+    throw new Error(
+      `This ${formatLabel} document appears to be password-protected or encrypted. Please unlock it before uploading.`
+    );
+  }
+
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buffer);
+  } catch {
+    throw new Error(`Invalid ${formatLabel} archive. Please upload a valid file.`);
+  }
+
+  if (zip.file('EncryptionInfo') || zip.file('EncryptedPackage')) {
+    throw new Error(
+      `This ${formatLabel} document is encrypted or password-protected. Please remove the password and try again.`
+    );
+  }
+
+  const entries = Object.values(zip.files);
+  if (entries.length === 0) {
+    throw new Error(`Invalid ${formatLabel} archive: archive contains no entries.`);
+  }
+  if (entries.length > MAX_ARCHIVE_ENTRIES) {
+    throw new Error(
+      `Invalid ${formatLabel} archive: exceeds safe limit of ${MAX_ARCHIVE_ENTRIES} archive entries.`
+    );
+  }
+
+  let declaredUncompressedTotal = 0;
+  for (const entry of entries) {
+    if (isSuspiciousZipEntryPath(entry.name)) {
+      throw new Error(`Invalid ${formatLabel} archive: suspicious entry path rejected.`);
+    }
+    const internal = entry as unknown as { _data?: { uncompressedSize?: number } };
+    const uSize = internal._data?.uncompressedSize;
+    if (typeof uSize === 'number' && Number.isFinite(uSize) && uSize > 0) {
+      declaredUncompressedTotal += uSize;
+    }
+  }
+
+  if (declaredUncompressedTotal > MAX_DECOMPRESSED_XML_BYTES) {
+    throw new Error(
+      `Invalid ${formatLabel} archive: uncompressed size exceeds safe 25 MB limit.`
+    );
+  }
+
+  const compressedLen = Math.max(1, buffer.byteLength);
+  if (
+    declaredUncompressedTotal > 1024 * 1024 &&
+    declaredUncompressedTotal / compressedLen > MAX_ZIP_EXPANSION_RATIO
+  ) {
+    throw new Error(
+      `Invalid ${formatLabel} archive: suspicious ZIP expansion ratio rejected.`
+    );
+  }
+
+  return zip;
 }
 
 async function extractPdfUnits(buffer: Buffer): Promise<{
@@ -127,19 +207,30 @@ async function extractPdfUnits(buffer: Buffer): Promise<{
     verbosity: 0,
   });
 
+  let pdf: Awaited<typeof loadingTask.promise> | null = null;
   try {
-    const pdf = await loadingTask.promise;
+    pdf = await loadingTask.promise;
+    if (pdf.numPages > MAX_PDF_PAGES) {
+      throw new Error(
+        `PDF page count (${pdf.numPages}) exceeds the safe ${MAX_PDF_PAGES}-page limit.`
+      );
+    }
+
     const units: { sourceRef: string; text: string }[] = [];
 
     for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
       const page = await pdf.getPage(pageNum);
-      const content = await page.getTextContent();
-      const pageText = content.items
-        .map((item) => ('str' in item ? item.str : ''))
-        .join(' ');
-      const cleaned = cleanExtractedText(pageText);
-      if (cleaned) {
-        units.push({ sourceRef: `Page ${pageNum}`, text: cleaned });
+      try {
+        const content = await page.getTextContent();
+        const pageText = content.items
+          .map((item) => ('str' in item ? item.str : ''))
+          .join(' ');
+        const cleaned = cleanExtractedText(pageText);
+        if (cleaned) {
+          units.push({ sourceRef: `Page ${pageNum}`, text: cleaned });
+        }
+      } finally {
+        page.cleanup();
       }
     }
 
@@ -152,7 +243,13 @@ async function extractPdfUnits(buffer: Buffer): Promise<{
         'This PDF is password-protected or encrypted. Please remove the password protection and try again.'
       );
     }
+    if (/exceeds the safe \d+-page limit/i.test(message)) {
+      throw new Error(message);
+    }
     throw new Error('Could not parse this PDF file. Please verify it is a valid, uncorrupted PDF.');
+  } finally {
+    await pdf?.destroy().catch(() => {});
+    await loadingTask.destroy().catch(() => {});
   }
 }
 
@@ -167,33 +264,19 @@ async function extractDocxUnits(buffer: Buffer): Promise<{
   units: { sourceRef: string; text: string }[];
   unitCount: number;
 }> {
-  if (isEncryptedCFBOfficeBuffer(buffer)) {
-    throw new Error(
-      'This DOCX document appears to be password-protected or encrypted. Please unlock it before uploading.'
-    );
-  }
-
-  let zip: JSZip;
-  try {
-    zip = await JSZip.loadAsync(buffer);
-  } catch {
-    throw new Error('Invalid DOCX archive. Please upload a valid .docx file.');
-  }
-
-  if (zip.file('EncryptionInfo') || zip.file('EncryptedPackage')) {
-    throw new Error(
-      'This DOCX document is encrypted or password-protected. Please remove the password and try again.'
-    );
-  }
+  const zip = await validateAndLoadOfficeZip(buffer, 'DOCX');
 
   const docFile = zip.file('word/document.xml');
   if (!docFile) {
     throw new Error('Invalid DOCX archive: missing word/document.xml');
   }
 
-  const xml = await docFile.async('string');
+  const rawBytes = await docFile.async('uint8array');
+  if (rawBytes.byteLength > MAX_DECOMPRESSED_XML_BYTES) {
+    throw new Error('Invalid DOCX archive: decompressed XML content exceeds safe 25 MB limit.');
+  }
+  const xml = new TextDecoder('utf-8').decode(rawBytes);
 
-  // Preserve table row/cell structure while extracting standalone paragraphs cleanly
   const blocks: string[] = [];
   const tablePlaceholders: string[] = [];
   const xmlWithTablesReplaced = xml.replace(/<w:tbl[\s\S]*?<\/w:tbl>/g, (tableXml) => {
@@ -242,19 +325,50 @@ async function extractDocxUnits(buffer: Buffer): Promise<{
   return { units, unitCount: Math.max(1, units.length) };
 }
 
-function extractXlsxUnits(buffer: Buffer): {
+function readSafeExcelCellText(cell: ExcelJS.Cell): string {
+  const val = cell.value;
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'object') {
+    if ('richText' in val && Array.isArray(val.richText)) {
+      return val.richText
+        .map((part) => (typeof part.text === 'string' ? part.text : ''))
+        .join('')
+        .trim();
+    }
+    if ('result' in val && val.result !== undefined && val.result !== null) {
+      return String(val.result).trim();
+    }
+    if ('text' in val && typeof val.text === 'string') {
+      return val.text.trim();
+    }
+  }
+  return '';
+}
+
+async function extractXlsxUnits(buffer: Buffer): Promise<{
   units: { sourceRef: string; text: string }[];
   unitCount: number;
-} {
-  if (isEncryptedCFBOfficeBuffer(buffer)) {
-    throw new Error(
-      'This Excel workbook appears to be password-protected or encrypted. Please unlock it before uploading.'
-    );
+}> {
+  // Pre-validate archive structure in JSZip before loading into ExcelJS memory
+  const zip = await validateAndLoadOfficeZip(buffer, 'XLSX');
+
+  // Verify decompressed XML size across key XLSX XML parts to defeat ZIP bombs
+  let xmlByteSum = 0;
+  for (const [entryName, file] of Object.entries(zip.files)) {
+    if (file.dir || !entryName.toLowerCase().endsWith('.xml')) continue;
+    const chunk = await file.async('uint8array');
+    xmlByteSum += chunk.byteLength;
+    if (xmlByteSum > MAX_DECOMPRESSED_XML_BYTES) {
+      throw new Error('Invalid XLSX archive: decompressed XML exceeds safe 25 MB limit.');
+    }
   }
 
-  let workbook: XLSX.WorkBook;
+  const workbook = new ExcelJS.Workbook();
   try {
-    workbook = XLSX.read(buffer, { type: 'buffer' });
+    await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
     if (/password|encrypt/i.test(msg)) {
@@ -263,57 +377,50 @@ function extractXlsxUnits(buffer: Buffer): {
     throw new Error('Invalid XLSX spreadsheet. Please upload a valid .xlsx file.');
   }
 
-  const units: { sourceRef: string; text: string }[] = [];
+  if (workbook.worksheets.length === 0) {
+    throw new Error('Invalid XLSX spreadsheet: workbook contains no worksheets.');
+  }
 
-  for (const sheetName of workbook.SheetNames) {
-    const sheet = workbook.Sheets[sheetName];
-    if (!sheet) continue;
-    const rows = XLSX.utils.sheet_to_json<(string | number | boolean | null)[]>(sheet, {
-      header: 1,
-      defval: '',
+  const units: { sourceRef: string; text: string }[] = [];
+  const MAX_SHEETS = 50;
+  const MAX_ROWS_PER_SHEET = 10_000;
+  const MAX_COLS_PER_ROW = 100;
+
+  for (const worksheet of workbook.worksheets.slice(0, MAX_SHEETS)) {
+    const lines: string[] = [];
+    let rowsRead = 0;
+
+    worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+      if (rowNumber > MAX_ROWS_PER_SHEET || rowsRead >= MAX_ROWS_PER_SHEET) return;
+      rowsRead += 1;
+
+      const cellTexts: string[] = [];
+      const colLimit = Math.min(row.cellCount || MAX_COLS_PER_ROW, MAX_COLS_PER_ROW);
+      for (let colIdx = 1; colIdx <= colLimit; colIdx += 1) {
+        const text = readSafeExcelCellText(row.getCell(colIdx));
+        if (text) cellTexts.push(text);
+      }
+      if (cellTexts.length > 0) {
+        lines.push(cellTexts.join(' | '));
+      }
     });
-    const lines = rows
-      .map((row) =>
-        row
-          .map((cell) => String(cell ?? '').trim())
-          .filter(Boolean)
-          .join(' | ')
-      )
-      .filter(Boolean);
 
     if (lines.length > 0) {
       units.push({
-        sourceRef: `Sheet: ${sheetName}`,
+        sourceRef: `Sheet: ${worksheet.name}`,
         text: lines.join('\n'),
       });
     }
   }
 
-  return { units, unitCount: workbook.SheetNames.length };
+  return { units, unitCount: workbook.worksheets.length };
 }
 
 async function extractPptxUnits(buffer: Buffer): Promise<{
   units: { sourceRef: string; text: string }[];
   unitCount: number;
 }> {
-  if (isEncryptedCFBOfficeBuffer(buffer)) {
-    throw new Error(
-      'This PowerPoint deck appears to be password-protected or encrypted. Please unlock it before uploading.'
-    );
-  }
-
-  let zip: JSZip;
-  try {
-    zip = await JSZip.loadAsync(buffer);
-  } catch {
-    throw new Error('Invalid PPTX archive. Please upload a valid .pptx file.');
-  }
-
-  if (zip.file('EncryptionInfo') || zip.file('EncryptedPackage')) {
-    throw new Error(
-      'This PowerPoint presentation is encrypted or password-protected. Please remove the password first.'
-    );
-  }
+  const zip = await validateAndLoadOfficeZip(buffer, 'PPTX');
 
   const slidePaths = Object.keys(zip.files)
     .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
@@ -326,11 +433,20 @@ async function extractPptxUnits(buffer: Buffer): Promise<{
   if (slidePaths.length === 0) {
     throw new Error('Invalid PPTX archive: no slides found');
   }
+  if (slidePaths.length > 250) {
+    throw new Error('Invalid PPTX archive: exceeds safe 250-slide limit.');
+  }
 
+  let totalSlideBytes = 0;
   const units: { sourceRef: string; text: string }[] = [];
   for (const slidePath of slidePaths) {
     const slideNum = slidePath.match(/slide(\d+)\.xml/)?.[1] ?? '?';
-    const xml = await zip.file(slidePath)!.async('string');
+    const rawBytes = await zip.file(slidePath)!.async('uint8array');
+    totalSlideBytes += rawBytes.byteLength;
+    if (totalSlideBytes > MAX_DECOMPRESSED_XML_BYTES) {
+      throw new Error('Invalid PPTX archive: decompressed XML content exceeds safe 25 MB limit.');
+    }
+    const xml = new TextDecoder('utf-8').decode(rawBytes);
     const textRuns = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)].map((m) =>
       decodeXmlEntities(m[1])
     );
@@ -349,34 +465,48 @@ async function extractPptxUnits(buffer: Buffer): Promise<{
 export async function extractDocumentFromBuffer(
   buffer: Buffer,
   rawFileName: string,
-  fileType: 'pdf' | 'docx' | 'xlsx' | 'pptx'
+  fileType: 'pdf' | 'docx' | 'xlsx' | 'pptx',
+  timeoutMs = MAX_EXTRACTION_MS
 ): Promise<ExtractedDocument> {
   const fileName = sanitizeFileName(rawFileName);
-  let units: { sourceRef: string; text: string }[] = [];
-  let unitCount = 0;
-  let unitLabel: DocumentMetadata['unitLabel'] = 'pages';
 
-  if (fileType === 'pdf') {
-    const res = await extractPdfUnits(buffer);
-    units = res.units;
-    unitCount = res.unitCount;
-    unitLabel = 'pages';
-  } else if (fileType === 'docx') {
-    const res = await extractDocxUnits(buffer);
-    units = res.units;
-    unitCount = res.unitCount;
-    unitLabel = 'sections';
-  } else if (fileType === 'xlsx') {
-    const res = extractXlsxUnits(buffer);
-    units = res.units;
-    unitCount = res.unitCount;
-    unitLabel = 'sheets';
-  } else {
+  const runExtraction = async () => {
+    if (fileType === 'pdf') {
+      const res = await extractPdfUnits(buffer);
+      return { ...res, unitLabel: 'pages' as const };
+    }
+    if (fileType === 'docx') {
+      const res = await extractDocxUnits(buffer);
+      return { ...res, unitLabel: 'sections' as const };
+    }
+    if (fileType === 'xlsx') {
+      const res = await extractXlsxUnits(buffer);
+      return { ...res, unitLabel: 'sheets' as const };
+    }
     const res = await extractPptxUnits(buffer);
-    units = res.units;
-    unitCount = res.unitCount;
-    unitLabel = 'slides';
+    return { ...res, unitLabel: 'slides' as const };
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('Document parsing timed out. Please try a smaller or simpler file.'));
+    }, timeoutMs);
+  });
+
+  let extractionResult: {
+    units: { sourceRef: string; text: string }[];
+    unitCount: number;
+    unitLabel: DocumentMetadata['unitLabel'];
+  };
+
+  try {
+    extractionResult = await Promise.race([runExtraction(), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+
+  const { units, unitCount, unitLabel } = extractionResult;
 
   const cleanText = cleanExtractedText(
     units.map((u) => `[${u.sourceRef}]\n${u.text}`).join('\n\n')

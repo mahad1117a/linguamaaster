@@ -1,6 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import {
+  isPrivateOrReservedIp,
+  readResponseBufferWithLimit,
+  safeFetch,
+} from '../security/ssrfGuard.ts';
 
 export type SupportedVocabLanguageId =
   | 'de'
@@ -136,9 +142,109 @@ const VOCAB_DIR = path.resolve(__dirname, '../../public/vocab');
 const localPackCache = new Map<SupportedVocabLanguageId, OnlineVocabEntry[]>();
 const lookupCache = new Map<string, { expiresAt: number; result: OnlineLookupResult }>();
 const sentenceCache = new Map<string, { expiresAt: number; result: SentenceTranslationResult }>();
-const countryCache = new Map<SupportedVocabLanguageId, { expiresAt: number; data: CountryCulturalInfo[] }>();
+const countryCache = new Map<
+  SupportedVocabLanguageId,
+  { expiresAt: number; data: CountryCulturalInfo[] }
+>();
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 350;
+const MAX_PUBLIC_API_RESPONSE_BYTES = 1024 * 1024; // 1 MB cap per upstream JSON response
+
+const TRUSTED_PUBLIC_API_HOSTS = [
+  'api.dictionaryapi.dev',
+  'api.mymemory.translated.net',
+  'en.wiktionary.org',
+  'restcountries.com',
+];
+
+const myMemoryResponseSchema = z.object({
+  responseData: z
+    .object({
+      translatedText: z.string().optional(),
+      match: z.number().optional(),
+    })
+    .optional(),
+  matches: z
+    .array(
+      z.object({
+        id: z.union([z.string(), z.number()]).optional(),
+        segment: z.string().optional(),
+        translation: z.string().optional(),
+        quality: z.union([z.string(), z.number()]).optional(),
+        'created-by': z.string().optional(),
+      })
+    )
+    .optional(),
+});
+
+const wiktionaryResponseSchema = z.record(
+  z.string(),
+  z.array(
+    z.object({
+      partOfSpeech: z.string().optional(),
+      language: z.string().optional(),
+      definitions: z
+        .array(
+          z.object({
+            definition: z.string().optional(),
+            parsedExamples: z.array(z.object({ example: z.string().optional() })).optional(),
+          })
+        )
+        .optional(),
+    })
+  )
+);
+
+const freeDictResponseSchema = z.array(
+  z.object({
+    phonetic: z.string().optional(),
+    phonetics: z
+      .array(z.object({ text: z.string().optional(), audio: z.string().optional() }))
+      .optional(),
+    meanings: z
+      .array(
+        z.object({
+          partOfSpeech: z.string().optional(),
+          definitions: z
+            .array(
+              z.object({
+                definition: z.string().optional(),
+                example: z.string().optional(),
+                synonyms: z.array(z.string()).optional(),
+                antonyms: z.array(z.string()).optional(),
+              })
+            )
+            .optional(),
+          synonyms: z.array(z.string()).optional(),
+          antonyms: z.array(z.string()).optional(),
+        })
+      )
+      .optional(),
+  })
+);
+
+const restCountriesResponseSchema = z.array(
+  z.object({
+    name: z
+      .object({
+        common: z.string().optional(),
+        official: z.string().optional(),
+        nativeName: z.record(z.string(), z.object({ common: z.string().optional() })).optional(),
+      })
+      .optional(),
+    cca2: z.string().optional(),
+    flag: z.string().optional(),
+    capital: z.array(z.string()).optional(),
+    region: z.string().optional(),
+    subregion: z.string().optional(),
+    population: z.number().optional(),
+    currencies: z
+      .record(z.string(), z.object({ name: z.string().optional(), symbol: z.string().optional() }))
+      .optional(),
+    languages: z.record(z.string(), z.string()).optional(),
+    flags: z.object({ svg: z.string().optional(), png: z.string().optional() }).optional(),
+  })
+);
 
 function stripHtmlTags(raw: string): string {
   return raw
@@ -157,12 +263,85 @@ function isNonLatinTargetScript(text: string): boolean {
   return /[^\u0000-\u024F\s.,!?'"()-]/.test(text);
 }
 
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    h === 'localhost' ||
+    h === '::1' ||
+    h === '0.0.0.0' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal')
+  ) {
+    return true;
+  }
+  if (isPrivateOrReservedIp(h)) return true;
+  return false;
+}
+
+export function sanitizeSafeExternalMediaUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 512) return undefined;
+  const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'https:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    if (isPrivateOrLoopbackHost(parsed.hostname)) return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchTrustedJson(
+  url: string,
+  allowedHost: string,
+  timeoutMs: number,
+  headers?: Record<string, string>
+): Promise<unknown | null> {
+  const maxAttempts = 2;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const resp = await safeFetch(
+        url,
+        { headers },
+        {
+          allowHttp: false,
+          allowedHostSuffixes: [allowedHost],
+          timeoutMs,
+        }
+      );
+      if (!resp.ok) {
+        if ((resp.status >= 500 || resp.status === 429) && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 150 * attempt));
+          continue;
+        }
+        return null;
+      }
+      const buf = await readResponseBufferWithLimit(resp, MAX_PUBLIC_API_RESPONSE_BYTES);
+      return JSON.parse(buf.toString('utf8')) as unknown;
+    } catch {
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 150 * attempt));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
 async function readLocalPack(langId: SupportedVocabLanguageId): Promise<OnlineVocabEntry[]> {
   if (localPackCache.has(langId)) {
     return localPackCache.get(langId)!;
   }
   try {
-    const raw = await fs.readFile(path.join(VOCAB_DIR, `${langId}.json`), 'utf8');
+    const resolvedPath = path.resolve(VOCAB_DIR, `${langId}.json`);
+    if (!resolvedPath.startsWith(VOCAB_DIR + path.sep)) {
+      return [];
+    }
+    const raw = await fs.readFile(resolvedPath, 'utf8');
     const parsed = JSON.parse(raw) as { vocabulary?: OnlineVocabEntry[] };
     const entries = Array.isArray(parsed.vocabulary) ? parsed.vocabulary : [];
     localPackCache.set(langId, entries);
@@ -181,21 +360,12 @@ async function fetchMyMemoryRaw(
     return { translated: text, matchScore: 100, matches: [] };
   }
   const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(fromCode)}|${encodeURIComponent(toCode)}`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(4500) });
-  if (!resp.ok) return { translated: null, matchScore: 0, matches: [] };
-  const data = (await resp.json().catch(() => null)) as {
-    responseStatus?: number;
-    responseData?: { translatedText?: string; match?: number };
-    matches?: Array<{
-      id?: string | number;
-      segment?: string;
-      translation?: string;
-      quality?: string | number;
-      'created-by'?: string;
-    }>;
-  } | null;
-  if (!data) return { translated: null, matchScore: 0, matches: [] };
-  const rawTranslated = data?.responseData?.translatedText?.trim();
+  const rawJson = await fetchTrustedJson(url, 'api.mymemory.translated.net', 4500);
+  const parsed = myMemoryResponseSchema.safeParse(rawJson);
+  if (!parsed.success) return { translated: null, matchScore: 0, matches: [] };
+
+  const data = parsed.data;
+  const rawTranslated = data.responseData?.translatedText?.trim();
   if (
     !rawTranslated ||
     /MYMEMORY WARNING/i.test(rawTranslated) ||
@@ -213,7 +383,7 @@ async function fetchMyMemoryRaw(
       segment: stripHtmlTags(m.segment || text),
       translation: stripHtmlTags(m.translation || ''),
       quality: typeof m.quality === 'number' ? m.quality : Number(m.quality) || 70,
-      createdBy: m['created-by'] || 'Human Community Translator',
+      createdBy: stripHtmlTags(m['created-by'] || 'Human Community Translator').slice(0, 80),
     }));
 
   return {
@@ -236,22 +406,13 @@ async function fetchWiktionaryDefinition(
   const cleanWord = word.trim().split(/\s+/)[0] || word.trim();
   if (!cleanWord) return null;
   const url = `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(cleanWord)}`;
-  const resp = await fetch(url, {
-    headers: { 'User-Agent': 'LinguaMasterAcademy/4.0.1 (educational-open-public-apis)' },
-    signal: AbortSignal.timeout(4500),
+  const rawJson = await fetchTrustedJson(url, 'en.wiktionary.org', 4500, {
+    'User-Agent': 'LinguaMasterAcademy/4.0.1 (educational-open-public-apis)',
   });
-  if (!resp.ok) return null;
-  const data = (await resp.json().catch(() => null)) as Record<
-    string,
-    Array<{
-      partOfSpeech?: string;
-      language?: string;
-      definitions?: Array<{ definition?: string; parsedExamples?: Array<{ example?: string }> }>;
-    }>
-  > | null;
-  if (!data || typeof data !== 'object') return null;
+  const parsed = wiktionaryResponseSchema.safeParse(rawJson);
+  if (!parsed.success) return null;
 
-  const sections = Object.values(data).flat();
+  const sections = Object.values(parsed.data).flat();
   const targetSection = sections.find(
     (s) => s.language?.toLowerCase() === wiktionaryLangName.toLowerCase()
   );
@@ -274,7 +435,7 @@ async function fetchWiktionaryDefinition(
   }
 
   return {
-    partOfSpeech: targetSection.partOfSpeech || 'Vocabulary',
+    partOfSpeech: stripHtmlTags(targetSection.partOfSpeech || 'Vocabulary').slice(0, 60),
     definitions: defs,
     examples: exs,
   };
@@ -293,39 +454,30 @@ async function fetchFreeDictEnglish(englishWord: string): Promise<FreeDictInfo |
   const cleanWord = englishWord.trim().split(/\s+/)[0]?.replace(/[^a-zA-Z-]/g, '');
   if (!cleanWord) return null;
   const url = `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(cleanWord.toLowerCase())}`;
-  const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
-  if (!resp.ok) return null;
-  const arr = (await resp.json().catch(() => null)) as Array<{
-    phonetic?: string;
-    phonetics?: Array<{ text?: string; audio?: string }>;
-    meanings?: Array<{
-      partOfSpeech?: string;
-      definitions?: Array<{ definition?: string; example?: string; synonyms?: string[]; antonyms?: string[] }>;
-      synonyms?: string[];
-      antonyms?: string[];
-    }>;
-  }> | null;
-  if (!Array.isArray(arr) || arr.length === 0) return null;
-  const first = arr[0];
-  if (!first) return null;
+  const rawJson = await fetchTrustedJson(url, 'api.dictionaryapi.dev', 4000);
+  const parsed = freeDictResponseSchema.safeParse(rawJson);
+  if (!parsed.success || parsed.data.length === 0) return null;
 
+  const first = parsed.data[0];
   let audioUrl: string | undefined;
   if (Array.isArray(first.phonetics)) {
-    const candidate = first.phonetics.find((p) => typeof p.audio === 'string' && p.audio.trim().length > 0);
+    const candidate = first.phonetics.find(
+      (p) => typeof p.audio === 'string' && p.audio.trim().length > 0
+    );
     if (candidate?.audio) {
-      audioUrl = candidate.audio.startsWith('//') ? `https:${candidate.audio}` : candidate.audio;
+      audioUrl = sanitizeSafeExternalMediaUrl(candidate.audio);
     }
   }
 
   const m = first.meanings?.[0];
   const d = m?.definitions?.[0];
   return {
-    ipa: first.phonetic || '',
+    ipa: stripHtmlTags(first.phonetic || '').slice(0, 80),
     audioUrl,
-    partOfSpeech: m?.partOfSpeech || 'Vocabulary',
-    example: d?.example || '',
-    synonyms: (m?.synonyms || d?.synonyms || []).slice(0, 4),
-    antonyms: (m?.antonyms || d?.antonyms || []).slice(0, 3),
+    partOfSpeech: stripHtmlTags(m?.partOfSpeech || 'Vocabulary').slice(0, 60),
+    example: stripHtmlTags(d?.example || '').slice(0, 300),
+    synonyms: (m?.synonyms || d?.synonyms || []).slice(0, 4).map(stripHtmlTags),
+    antonyms: (m?.antonyms || d?.antonyms || []).slice(0, 3).map(stripHtmlTags),
   };
 }
 
@@ -494,7 +646,6 @@ export class OnlineVocabService {
           });
         }
       } else {
-        // English -> targetLanguage + Urdu
         const [targetRes, urRes, dictInfo] = await Promise.all([
           fetchMyMemoryRaw(query, 'en', langMeta.myMemoryCode).catch(() => null),
           fetchMyMemoryRaw(query, 'en', 'ur').catch(() => null),
@@ -628,49 +779,36 @@ export class OnlineVocabService {
 
     try {
       const url = `https://restcountries.com/v3.1/lang/${meta.restCountriesCode}?fields=name,cca2,flag,capital,region,subregion,population,currencies,languages,flags`;
-      const resp = await fetch(url, { signal: AbortSignal.timeout(4500) });
-      if (resp.ok) {
-        const data = (await resp.json().catch(() => null)) as Array<{
-          name?: { common?: string; official?: string; nativeName?: Record<string, { common?: string }> };
-          cca2?: string;
-          flag?: string;
-          capital?: string[];
-          region?: string;
-          subregion?: string;
-          population?: number;
-          currencies?: Record<string, { name?: string; symbol?: string }>;
-          languages?: Record<string, string>;
-          flags?: { svg?: string; png?: string };
-        }> | null;
+      const rawJson = await fetchTrustedJson(url, 'restcountries.com', 4500);
+      const parsed = restCountriesResponseSchema.safeParse(rawJson);
 
-        if (Array.isArray(data) && data.length > 0) {
-          const liveList: CountryCulturalInfo[] = data.slice(0, 8).map((c) => {
-            const nativeNames = c.name?.nativeName ? Object.values(c.name.nativeName) : [];
-            const nativeFirst = nativeNames[0]?.common || '';
-            const currList = c.currencies
-              ? Object.entries(c.currencies).map(([k, v]) => `${v.name || k} (${v.symbol || k})`)
-              : [];
-            const langList = c.languages ? Object.values(c.languages) : [];
+      if (parsed.success && parsed.data.length > 0) {
+        const liveList: CountryCulturalInfo[] = parsed.data.slice(0, 8).map((c) => {
+          const nativeNames = c.name?.nativeName ? Object.values(c.name.nativeName) : [];
+          const nativeFirst = nativeNames[0]?.common || '';
+          const currList = c.currencies
+            ? Object.entries(c.currencies).map(([k, v]) => `${v.name || k} (${v.symbol || k})`)
+            : [];
+          const langList = c.languages ? Object.values(c.languages) : [];
 
-            return {
-              name: c.name?.common || 'Country',
-              officialName: c.name?.official || c.name?.common || '',
-              nativeName: nativeFirst,
-              code: c.cca2 || '',
-              flagEmoji: c.flag || '🌐',
-              capital: c.capital?.[0] || 'Capital',
-              region: c.region || 'Region',
-              subregion: c.subregion || '',
-              population: c.population || 0,
-              currencies: currList,
-              languages: langList,
-              flagUrl: c.flags?.svg || c.flags?.png,
-            };
-          });
+          return {
+            name: c.name?.common || 'Country',
+            officialName: c.name?.official || c.name?.common || '',
+            nativeName: nativeFirst,
+            code: c.cca2 || '',
+            flagEmoji: c.flag || '🌐',
+            capital: c.capital?.[0] || 'Capital',
+            region: c.region || 'Region',
+            subregion: c.subregion || '',
+            population: c.population || 0,
+            currencies: currList,
+            languages: langList,
+            flagUrl: sanitizeSafeExternalMediaUrl(c.flags?.svg || c.flags?.png),
+          };
+        });
 
-          countryCache.set(languageId, { expiresAt: Date.now() + CACHE_TTL_MS, data: liveList });
-          return liveList;
-        }
+        countryCache.set(languageId, { expiresAt: Date.now() + CACHE_TTL_MS, data: liveList });
+        return liveList;
       }
     } catch {
       // Fallback cleanly to built-in verified country records
@@ -770,10 +908,17 @@ export class OnlineVocabService {
         pingUrl = 'https://restcountries.com/v3.1/name/germany?fields=name';
       }
 
-      const resp = await fetch(pingUrl, {
-        headers: { 'User-Agent': 'LinguaMasterAcademy/4.0.1 (ping-check)' },
-        signal: AbortSignal.timeout(4000),
-      });
+      const resp = await safeFetch(
+        pingUrl,
+        {
+          headers: { 'User-Agent': 'LinguaMasterAcademy/4.0.1 (ping-check)' },
+        },
+        {
+          allowHttp: false,
+          allowedHostSuffixes: TRUSTED_PUBLIC_API_HOSTS,
+          timeoutMs: 4000,
+        }
+      );
       const latencyMs = Date.now() - start;
       return {
         ok: resp.ok,

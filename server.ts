@@ -1,10 +1,25 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import helmet from 'helmet';
 import multer from 'multer';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AIService } from './server/ai/AIService.ts';
 import type { ExtractedDocument, ProviderKind } from './server/ai/AIProvider.ts';
 import { extractDocumentFromBuffer, sanitizeFileName } from './server/documents/extractor.ts';
+import { validateServerEnvironment } from './server/security/envCheck.ts';
+import { parseValidatedFallbackDocument } from './server/security/fallbackSchema.ts';
+import {
+  BoundedMemoryRateLimitStore,
+  ConcurrencyLimiter,
+  type RateLimitDecision,
+} from './server/security/rateLimiter.ts';
+import {
+  type AuthenticatedRequest,
+  requireSessionAndCsrf,
+  SessionManager,
+} from './server/security/sessionAuth.ts';
 import { resolveTtsLangCode, synthesizeWebTtsAudio } from './server/tts/ttsService.ts';
 import {
   isSupportedVocabLanguageId,
@@ -41,6 +56,10 @@ const ALLOWED_MIMES: Record<'pdf' | 'docx' | 'xlsx' | 'pptx', Set<string>> = {
   ]),
 };
 
+const MAX_STORED_DOCUMENTS = 200;
+const DOCUMENT_TTL_MS = 2 * 60 * 60 * 1000;
+const SAFE_DOC_ID_REGEX = /^[a-zA-Z0-9_-]{8,80}$/;
+
 function hasValidMagicSignature(
   buffer: Buffer,
   fileType: 'pdf' | 'docx' | 'xlsx' | 'pptx'
@@ -56,18 +75,78 @@ function hasValidMagicSignature(
   return isZip || isEncryptedCFB;
 }
 
+function getAllowedOrigins(reqHost: string | undefined): Set<string> {
+  const allowed = new Set<string>();
+  if (reqHost) allowed.add(reqHost.toLowerCase());
+  if (process.env.APP_URL) {
+    try {
+      allowed.add(new URL(process.env.APP_URL).host.toLowerCase());
+    } catch {
+      // ignore malformed APP_URL
+    }
+  }
+  if (process.env.ALLOWED_ORIGINS) {
+    for (const raw of process.env.ALLOWED_ORIGINS.split(',')) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      try {
+        allowed.add(new URL(trimmed).host.toLowerCase());
+      } catch {
+        allowed.add(trimmed.toLowerCase());
+      }
+    }
+  }
+  return allowed;
+}
+
+function applyRateLimitHeaders(res: Response, decision: RateLimitDecision): void {
+  res.setHeader('RateLimit-Limit', String(decision.limit));
+  res.setHeader('RateLimit-Remaining', String(decision.remaining));
+  res.setHeader('RateLimit-Reset', String(Math.ceil(decision.resetAtMs / 1000)));
+  if (!decision.allowed) {
+    res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+  }
+}
+
+interface RequestWithId extends Request {
+  requestId?: string;
+}
+
 export interface CreateAppOptions {
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
+  sessionSecret?: string;
+  sessionTtlMs?: number;
+  documentTtlMs?: number;
+  maxConcurrentExtractions?: number;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  const isProd = process.env.NODE_ENV === 'production';
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
   const aiService = new AIService();
   const onlineVocabService = new OnlineVocabService();
+  const sessionManager = new SessionManager({
+    secret: options.sessionSecret,
+    ttlMs: options.sessionTtlMs,
+  });
+  const docTtlMs = options.documentTtlMs ?? DOCUMENT_TTL_MS;
 
-  // Transient in-memory document store (no sensitive document content persisted on server disk or logs)
-  const documentStore = new Map<string, { doc: ExtractedDocument; expiresAt: number }>();
+  const rateLimitStore = new BoundedMemoryRateLimitStore(5000);
+  const extractionConcurrency = new ConcurrencyLimiter(
+    options.maxConcurrentExtractions ?? 4
+  );
+  const baseLimitMax = options.rateLimitMax ?? 40;
+  const rateLimitWindowMs = options.rateLimitWindowMs ?? 60_000;
+
+  // Transient in-memory document store bound to session owner
+  const documentStore = new Map<
+    string,
+    { doc: ExtractedDocument; ownerSessionId: string; expiresAt: number }
+  >();
 
   function pruneExpiredDocuments() {
     const now = Date.now();
@@ -76,39 +155,102 @@ export function createApp(options: CreateAppOptions = {}) {
         documentStore.delete(id);
       }
     }
+    rateLimitStore.prune(rateLimitWindowMs, now);
   }
   setInterval(pruneExpiredDocuments, 10 * 60 * 1000).unref();
 
-  // Security headers (preserve iframe embed compatibility for AI Studio preview)
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'same-origin');
-    res.setHeader('X-DNS-Prefetch-Control', 'off');
-    res.setHeader('Permissions-Policy', 'microphone=(self)');
+  // Request correlation ID
+  app.use((req: RequestWithId, res, next) => {
+    const incoming = req.headers['x-request-id'];
+    const validIncoming =
+      typeof incoming === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(incoming)
+        ? incoming
+        : undefined;
+    const reqId = validIncoming ?? crypto.randomUUID();
+    req.requestId = reqId;
+    res.setHeader('X-Request-Id', reqId);
     next();
   });
 
-  // Origin / CORS validation for /api routes (no wildcard CORS)
+  // Security headers via Helmet (CSP + HSTS in prod + iframe embed compatibility for AI Studio)
+  app.use(
+    helmet({
+      frameguard: false,
+      crossOriginEmbedderPolicy: false,
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+      referrerPolicy: { policy: 'same-origin' },
+      hsts: isProd ? { maxAge: 31_536_000, includeSubDomains: true } : false,
+      contentSecurityPolicy: {
+        useDefaults: true,
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: isProd ? ["'self'"] : ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+          mediaSrc: ["'self'", 'blob:', 'data:', 'https:'],
+          connectSrc: isProd
+            ? [
+                "'self'",
+                'https://api.dictionaryapi.dev',
+                'https://api.mymemory.translated.net',
+                'https://en.wiktionary.org',
+                'https://restcountries.com',
+              ]
+            : [
+                "'self'",
+                'ws:',
+                'wss:',
+                'https://api.dictionaryapi.dev',
+                'https://api.mymemory.translated.net',
+                'https://en.wiktionary.org',
+                'https://restcountries.com',
+              ],
+          objectSrc: ["'none'"],
+          baseUri: ["'self'"],
+          formAction: ["'self'"],
+          frameAncestors: [
+            "'self'",
+            'https://aistudio.google.com',
+            'https://*.google.com',
+            'https://*.googleusercontent.com',
+          ],
+        },
+      },
+    })
+  );
+
+  app.use((_req, res, next) => {
+    res.setHeader('Permissions-Policy', 'microphone=(self), geolocation=(), camera=()');
+    next();
+  });
+
+  // Strict trusted-origin CORS for /api routes (no wildcard CORS, supports credentials)
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
     if (origin) {
       try {
         const parsed = new URL(origin);
-        const host = req.headers.host;
-        const appUrlHost = process.env.APP_URL ? new URL(process.env.APP_URL).host : null;
-        const allowed =
-          parsed.host === host ||
-          (appUrlHost && parsed.host === appUrlHost) ||
-          parsed.hostname === 'localhost' ||
-          parsed.hostname === '127.0.0.1';
-        if (!allowed) {
+        const allowedHosts = getAllowedOrigins(req.headers.host);
+        const originHost = parsed.host.toLowerCase();
+        const isLocalhost =
+          parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+        if (!allowedHosts.has(originHost) && !isLocalhost) {
           res.status(403).json({ error: 'Cross-origin request blocked by server policy.' });
           return;
         }
         res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, X-CSRF-Token, X-Request-Id'
+        );
+        res.setHeader(
+          'Access-Control-Expose-Headers',
+          'X-CSRF-Token, X-Request-Id, Retry-After'
+        );
       } catch {
         res.status(403).json({ error: 'Invalid request origin.' });
         return;
@@ -121,24 +263,29 @@ export function createApp(options: CreateAppOptions = {}) {
     next();
   });
 
-  // Sliding-window rate limiter on /api/documents/*
-  const rateLimitMax = options.rateLimitMax ?? 40;
-  const rateLimitWindowMs = options.rateLimitWindowMs ?? 60_000;
-  const ipRequests = new Map<string, number[]>();
-
-  app.use('/api/documents', (req, res, next) => {
-    const ip = req.ip || req.socket.remoteAddress || 'local';
-    const now = Date.now();
-    const cutoff = now - rateLimitWindowMs;
-    const recent = (ipRequests.get(ip) ?? []).filter((ts) => ts > cutoff);
-    if (recent.length >= rateLimitMax) {
-      res.status(429).json({
-        error: 'Too many document requests. Please wait a moment before trying again.',
+  // Strict Content-Type validation for POST endpoints
+  app.use('/api', (req, res, next) => {
+    if (req.method !== 'POST') {
+      next();
+      return;
+    }
+    const contentType = (req.headers['content-type'] || '').toLowerCase();
+    if (req.path === '/documents/analyze') {
+      if (!contentType.includes('multipart/form-data')) {
+        res.status(415).json({
+          error: 'Unsupported Content-Type. Expected multipart/form-data for document upload.',
+        });
+        return;
+      }
+      next();
+      return;
+    }
+    if (!contentType.includes('application/json')) {
+      res.status(415).json({
+        error: 'Unsupported Content-Type. Expected application/json.',
       });
       return;
     }
-    recent.push(now);
-    ipRequests.set(ip, recent);
     next();
   });
 
@@ -147,18 +294,64 @@ export function createApp(options: CreateAppOptions = {}) {
     limits: {
       fileSize: 15 * 1024 * 1024, // 15 MB limit
       files: 1,
+      fields: 10,
+      fieldSize: 8 * 1024,
     },
   });
 
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '512kb' }));
+
+  function getClientBucketKey(req: Request, prefix: string): string {
+    const session = sessionManager.readSessionFromRequest(req);
+    const ip = req.ip || req.socket.remoteAddress || 'local';
+    return session ? `${prefix}:sid:${session.sessionId}` : `${prefix}:ip:${ip}`;
+  }
+
+  function enforceRouteRateLimit(
+    req: Request,
+    res: Response,
+    routeKey: string,
+    maxRequests: number,
+    message: string
+  ): boolean {
+    const decision = rateLimitStore.consume(
+      getClientBucketKey(req, routeKey),
+      maxRequests,
+      rateLimitWindowMs
+    );
+    applyRateLimitHeaders(res, decision);
+    if (!decision.allowed) {
+      res.status(429).json({
+        error: message,
+        retryAfterSeconds: decision.retryAfterSeconds,
+      });
+      return false;
+    }
+    return true;
+  }
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, apiKeyRequired: false });
   });
 
-  app.get('/api/ai/status', async (_req, res) => {
+  // Issues or validates signed anonymous session cookie + CSRF token
+  app.get('/api/session', (req, res) => {
+    const existing = sessionManager.readSessionFromRequest(req);
+    const active = sessionManager.issueSessionCookies(req, res, existing ?? undefined);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      sessionActive: true,
+      csrfToken: active.csrfToken,
+      expiresAt: active.expiresAt,
+    });
+  });
+
+  app.get('/api/ai/status', async (req, res) => {
     try {
+      const existing = sessionManager.readSessionFromRequest(req);
+      sessionManager.issueSessionCookies(req, res, existing ?? undefined);
       const status = await aiService.getStatus();
+      res.setHeader('Cache-Control', 'no-store');
       res.json(status);
     } catch {
       res.status(500).json({
@@ -167,7 +360,8 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  const vocabIpRequests = new Map<string, number[]>();
+  const ALLOWED_TRANSLATE_CODE = /^[a-z]{2,3}(?:-[A-Z]{2})?$/;
+
   app.get('/api/vocab/status', (_req, res) => {
     res.json({
       apiKeyRequired: false,
@@ -192,6 +386,17 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.get('/api/public-apis/ping', async (req, res) => {
+    if (
+      !enforceRouteRateLimit(
+        req,
+        res,
+        'public-ping',
+        Math.max(baseLimitMax, 30),
+        'Too many connectivity checks. Please wait a moment.'
+      )
+    ) {
+      return;
+    }
     try {
       const provider = typeof req.query.provider === 'string' ? req.query.provider : 'free-dict';
       const result = await onlineVocabService.pingProvider(provider);
@@ -203,6 +408,18 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.get('/api/tts', async (req, res) => {
     try {
+      if (
+        !enforceRouteRateLimit(
+          req,
+          res,
+          'tts',
+          Math.max(baseLimitMax * 2, 80),
+          'Too many audio synthesis requests. Please wait a moment.'
+        )
+      ) {
+        return;
+      }
+
       const text = typeof req.query.text === 'string' ? req.query.text.trim() : '';
       const lang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'ar';
       const rateRaw = typeof req.query.rate === 'string' ? Number(req.query.rate) : 1;
@@ -232,6 +449,17 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.get('/api/vocab/countries', async (req, res) => {
+    if (
+      !enforceRouteRateLimit(
+        req,
+        res,
+        'countries',
+        Math.max(baseLimitMax * 2, 60),
+        'Too many country cultural requests. Please wait a moment.'
+      )
+    ) {
+      return;
+    }
     try {
       const langIdRaw = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'ar';
       if (!isSupportedVocabLanguageId(langIdRaw)) {
@@ -252,6 +480,18 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.post('/api/vocab/translate-sentence', async (req, res) => {
     try {
+      if (
+        !enforceRouteRateLimit(
+          req,
+          res,
+          'translate',
+          baseLimitMax,
+          'Too many translation requests. Please wait a moment before trying again.'
+        )
+      ) {
+        return;
+      }
+
       const body = req.body as {
         text?: unknown;
         from?: unknown;
@@ -265,6 +505,10 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(400).json({ error: 'Please enter a sentence or phrase (1–400 characters).' });
         return;
       }
+      if (!ALLOWED_TRANSLATE_CODE.test(from) || !ALLOWED_TRANSLATE_CODE.test(to)) {
+        res.status(400).json({ error: 'Invalid source or target language code.' });
+        return;
+      }
       const result = await onlineVocabService.translateSentence(text, from, to);
       res.json(result);
     } catch {
@@ -274,17 +518,17 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.post('/api/vocab/lookup', async (req, res) => {
     try {
-      const ip = req.ip || req.socket.remoteAddress || 'local';
-      const now = Date.now();
-      const recent = (vocabIpRequests.get(ip) ?? []).filter((ts) => ts > now - rateLimitWindowMs);
-      if (recent.length >= rateLimitMax) {
-        res.status(429).json({
-          error: 'Too many dictionary lookups. Please wait a moment before trying again.',
-        });
+      if (
+        !enforceRouteRateLimit(
+          req,
+          res,
+          'vocab-lookup',
+          baseLimitMax,
+          'Too many dictionary lookups. Please wait a moment before trying again.'
+        )
+      ) {
         return;
       }
-      recent.push(now);
-      vocabIpRequests.set(ip, recent);
 
       const body = req.body as {
         query?: unknown;
@@ -313,116 +557,175 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/api/documents/analyze', (req, res, next) => {
-    upload.single('file')(req, res, (err) => {
-      if (err) {
-        if (err instanceof multer.MulterError) {
-          if (err.code === 'LIMIT_FILE_SIZE') {
-            res.status(413).json({ error: 'File exceeds the 15 MB upload limit.' });
-            return;
-          }
-          res.status(400).json({ error: `Upload error: ${err.message}` });
-          return;
-        }
-        next(err);
+  const sessionAndCsrfGuard = requireSessionAndCsrf(sessionManager);
+
+  app.post(
+    '/api/documents/analyze',
+    sessionAndCsrfGuard,
+    (req, res, next) => {
+      if (
+        !enforceRouteRateLimit(
+          req,
+          res,
+          'doc-analyze',
+          options.rateLimitMax ?? 15,
+          'Too many document upload/analysis requests. Please wait a moment before trying again.'
+        )
+      ) {
         return;
       }
       next();
-    });
-  }, async (req, res) => {
-    try {
-      if (!req.file) {
-        res.status(400).json({ error: 'Please select a .pdf, .docx, .xlsx, or .pptx file to analyze.' });
-        return;
-      }
-
-      const safeName = sanitizeFileName(req.file.originalname);
-      const ext = path.extname(safeName).toLowerCase();
-      const fileType = ALLOWED_EXTENSIONS.get(ext);
-      if (!fileType) {
-        res.status(400).json({
-          error: 'Unsupported file format. Accepted formats: .pdf, .docx, .xlsx, .pptx.',
-        });
-        return;
-      }
-
-      const mime = (req.file.mimetype || '').toLowerCase();
-      if (mime && !ALLOWED_MIMES[fileType].has(mime)) {
-        res.status(400).json({
-          error: `Unsupported MIME type "${mime}" for .${fileType} upload.`,
-        });
-        return;
-      }
-
-      if (!hasValidMagicSignature(req.file.buffer, fileType)) {
-        res.status(400).json({
-          error: `The uploaded file content does not match a valid .${fileType} binary signature.`,
-        });
-        return;
-      }
-
-      const targetLanguage =
-        typeof req.body?.targetLanguage === 'string' && req.body.targetLanguage.trim()
-          ? req.body.targetLanguage.trim().slice(0, 40)
-          : 'German';
-
-      const rawProvider = req.body?.provider;
-      const requestedProvider: ProviderKind | 'auto' =
-        rawProvider === 'local-ai' ||
-        rawProvider === 'public-ai' ||
-        rawProvider === 'rule-based' ||
-        rawProvider === 'auto'
-          ? rawProvider
-          : 'rule-based';
-
-      const externalTransferConfirmed =
-        req.body?.externalTransferConfirmed === 'true' ||
-        req.body?.externalTransferConfirmed === true;
-
-      const extracted = await extractDocumentFromBuffer(req.file.buffer, safeName, fileType);
-
-      if (!extracted.cleanText) {
-        res.status(422).json({
-          error:
-            'No extractable text was found in this file. Scanned image-only PDFs without embedded text require OCR.',
-        });
-        return;
-      }
-
-      // Store in transient memory for follow-up Q&A (expires in 2 hours)
-      documentStore.set(extracted.metadata.id, {
-        doc: extracted,
-        expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+    },
+    (req, res, next) => {
+      upload.single('file')(req, res, (err) => {
+        if (err) {
+          if (err instanceof multer.MulterError) {
+            if (err.code === 'LIMIT_FILE_SIZE') {
+              res.status(413).json({ error: 'File exceeds the 15 MB upload limit.' });
+              return;
+            }
+            res.status(400).json({ error: `Upload error: ${err.message}` });
+            return;
+          }
+          next(err);
+          return;
+        }
+        next();
       });
+    },
+    async (req: AuthenticatedRequest, res) => {
+      const releaseSlot = extractionConcurrency.tryAcquire();
+      if (!releaseSlot) {
+        res.setHeader('Retry-After', '5');
+        res.status(503).json({
+          error: 'Document processing queue is busy. Please retry in a few seconds.',
+        });
+        return;
+      }
 
-      const analysis = await aiService.analyzeDocument(extracted, targetLanguage, {
-        requestedProvider,
-        externalTransferConfirmed,
-      });
+      try {
+        if (!req.file) {
+          res
+            .status(400)
+            .json({ error: 'Please select a .pdf, .docx, .xlsx, or .pptx file to analyze.' });
+          return;
+        }
 
-      res.json({
-        document: extracted,
-        analysis,
-      });
-    } catch (err) {
-      const safeMessage =
-        err instanceof Error &&
-        /password|encrypted|invalid|corrupt|slides|missing/i.test(err.message)
-          ? err.message
-          : 'Document extraction failed. Please verify the file is valid and unencrypted.';
-      res.status(422).json({ error: safeMessage });
+        const safeName = sanitizeFileName(req.file.originalname);
+        const ext = path.extname(safeName).toLowerCase();
+        const fileType = ALLOWED_EXTENSIONS.get(ext);
+        if (!fileType) {
+          res.status(400).json({
+            error: 'Unsupported file format. Accepted formats: .pdf, .docx, .xlsx, .pptx.',
+          });
+          return;
+        }
+
+        const mime = (req.file.mimetype || '').toLowerCase();
+        if (mime && !ALLOWED_MIMES[fileType].has(mime)) {
+          res.status(400).json({
+            error: `Unsupported MIME type "${mime}" for .${fileType} upload.`,
+          });
+          return;
+        }
+
+        if (!hasValidMagicSignature(req.file.buffer, fileType)) {
+          res.status(400).json({
+            error: `The uploaded file content does not match a valid .${fileType} binary signature.`,
+          });
+          return;
+        }
+
+        const targetLanguage =
+          typeof req.body?.targetLanguage === 'string' && req.body.targetLanguage.trim()
+            ? req.body.targetLanguage.trim().slice(0, 40)
+            : 'German';
+
+        const rawProvider = req.body?.provider;
+        const requestedProvider: ProviderKind | 'auto' =
+          rawProvider === 'local-ai' ||
+          rawProvider === 'public-ai' ||
+          rawProvider === 'rule-based' ||
+          rawProvider === 'auto'
+            ? rawProvider
+            : 'rule-based';
+
+        const externalTransferConfirmed =
+          req.body?.externalTransferConfirmed === 'true' ||
+          req.body?.externalTransferConfirmed === true;
+
+        const extracted = await extractDocumentFromBuffer(req.file.buffer, safeName, fileType);
+
+        if (!extracted.cleanText) {
+          res.status(422).json({
+            error:
+              'No extractable text was found in this file. Scanned image-only PDFs without embedded text require OCR.',
+          });
+          return;
+        }
+
+        // Enforce store cap cleanly to avoid memory exhaustion
+        if (documentStore.size >= MAX_STORED_DOCUMENTS) {
+          pruneExpiredDocuments();
+          if (documentStore.size >= MAX_STORED_DOCUMENTS) {
+            const oldestKey = documentStore.keys().next().value;
+            if (oldestKey) documentStore.delete(oldestKey);
+          }
+        }
+
+        // Bind uploaded document strictly to the uploader's session ID
+        documentStore.set(extracted.metadata.id, {
+          doc: extracted,
+          ownerSessionId: req.sessionContext!.sessionId,
+          expiresAt: Date.now() + docTtlMs,
+        });
+
+        const analysis = await aiService.analyzeDocument(extracted, targetLanguage, {
+          requestedProvider,
+          externalTransferConfirmed,
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          document: extracted,
+          analysis,
+        });
+      } catch (err) {
+        const safeMessage =
+          err instanceof Error &&
+          /password|encrypted|invalid|corrupt|slides|missing|limit|timed out|worksheets|suspicious/i.test(
+            err.message
+          )
+            ? err.message
+            : 'Document extraction failed. Please verify the file is valid and unencrypted.';
+        res.status(422).json({ error: safeMessage });
+      } finally {
+        releaseSlot();
+      }
     }
-  });
+  );
 
-  app.post('/api/documents/ask', async (req, res) => {
+  app.post('/api/documents/ask', sessionAndCsrfGuard, async (req: AuthenticatedRequest, res) => {
     try {
+      if (
+        !enforceRouteRateLimit(
+          req,
+          res,
+          'doc-ask',
+          options.rateLimitMax ?? 30,
+          'Too many document question requests. Please wait a moment before trying again.'
+        )
+      ) {
+        return;
+      }
+
       const body = req.body as {
         documentId?: unknown;
         question?: unknown;
         targetLanguage?: unknown;
         provider?: unknown;
         externalTransferConfirmed?: unknown;
-        fallbackDocument?: ExtractedDocument;
+        fallbackDocument?: unknown;
       };
 
       const question = typeof body?.question === 'string' ? body.question.trim().slice(0, 500) : '';
@@ -431,24 +734,43 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
-      const docId = typeof body?.documentId === 'string' ? body.documentId : '';
-      let doc = docId ? documentStore.get(docId)?.doc : undefined;
+      const docId = typeof body?.documentId === 'string' ? body.documentId.trim() : '';
+      if (docId && !SAFE_DOC_ID_REGEX.test(docId)) {
+        res.status(400).json({ error: 'Invalid document identifier format.' });
+        return;
+      }
 
-      // Allow client-supplied extracted document if server memory expired
-      if (
-        !doc &&
-        body?.fallbackDocument &&
-        typeof body.fallbackDocument === 'object' &&
-        Array.isArray(body.fallbackDocument.chunks) &&
-        body.fallbackDocument.metadata &&
-        typeof body.fallbackDocument.metadata.fileName === 'string'
-      ) {
-        doc = body.fallbackDocument;
+      let doc: ExtractedDocument | undefined;
+      const storedEntry = docId ? documentStore.get(docId) : undefined;
+
+      if (storedEntry) {
+        if (storedEntry.expiresAt <= Date.now()) {
+          documentStore.delete(docId);
+        } else if (storedEntry.ownerSessionId !== req.sessionContext!.sessionId) {
+          res.status(403).json({
+            error: 'Access denied: this document belongs to another session.',
+          });
+          return;
+        } else {
+          doc = storedEntry.doc;
+        }
+      }
+
+      // If not found (or expired) in server memory, allow strictly schema-validated fallbackDocument
+      if (!doc && body?.fallbackDocument !== undefined) {
+        const validatedFallback = parseValidatedFallbackDocument(body.fallbackDocument);
+        if (!validatedFallback) {
+          res.status(400).json({
+            error: 'Malformed or oversized fallbackDocument payload rejected.',
+          });
+          return;
+        }
+        doc = validatedFallback;
       }
 
       if (!doc) {
         res.status(404).json({
-          error: 'Document session not found or deleted. Please re-upload the document.',
+          error: 'Document session not found, expired, or deleted. Please re-upload the document.',
         });
         return;
       }
@@ -473,6 +795,7 @@ export function createApp(options: CreateAppOptions = {}) {
         externalTransferConfirmed,
       });
 
+      res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch {
       res.status(500).json({
@@ -481,26 +804,68 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.delete('/api/documents/:id', (req, res) => {
+  app.delete('/api/documents/:id', sessionAndCsrfGuard, (req: AuthenticatedRequest, res) => {
+    if (
+      !enforceRouteRateLimit(
+        req,
+        res,
+        'doc-delete',
+        baseLimitMax,
+        'Too many document delete requests. Please wait a moment.'
+      )
+    ) {
+      return;
+    }
+
     const id = req.params.id;
+    if (!SAFE_DOC_ID_REGEX.test(id)) {
+      res.status(400).json({ error: 'Invalid document identifier.', deleted: false });
+      return;
+    }
+
+    const entry = documentStore.get(id);
+    if (!entry) {
+      res.json({ deleted: false });
+      return;
+    }
+
+    if (entry.ownerSessionId !== req.sessionContext!.sessionId) {
+      res.status(403).json({
+        error: 'Access denied: cannot delete a document owned by another session.',
+        deleted: false,
+      });
+      return;
+    }
+
     const existed = documentStore.delete(id);
     res.json({ deleted: existed });
   });
 
-  // JSON error handler hiding stack traces in production
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    const isProd = process.env.NODE_ENV === 'production';
-    const message =
-      !isProd && err instanceof Error ? err.message : 'An unexpected server error occurred.';
-    res.status(500).json({ error: message });
+  // Safe JSON error handler (no stack traces or secrets returned; logs only sanitized error metadata)
+  app.use((err: unknown, req: RequestWithId, res: Response, _next: NextFunction) => {
+    const reqId = req.requestId ?? 'unknown';
+    if (err instanceof SyntaxError && 'status' in err) {
+      res.status(400).json({ error: 'Malformed JSON request body.', requestId: reqId });
+      return;
+    }
+    const errMsg = err instanceof Error ? err.message : 'Unexpected server error';
+    console.error(`[server-error] requestId=${reqId} path=${req.path} msg=${errMsg}`);
+    res.status(500).json({
+      error: !isProd && err instanceof Error ? err.message : 'An unexpected server error occurred.',
+      requestId: reqId,
+    });
   });
 
   return app;
 }
 
-const PORT = Number(process.env.PORT) || 3000;
+const envReport = validateServerEnvironment();
+const PORT = envReport.port;
 
 async function startServer() {
+  for (const warning of envReport.warnings) {
+    console.warn(`[env-warning] ${warning}`);
+  }
   const app = createApp();
 
   if (process.env.NODE_ENV !== 'production') {
