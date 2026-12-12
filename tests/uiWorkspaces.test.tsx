@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import App, { isDockedDevToolsOpen, isInspectionShortcut } from '../src/App';
 import { DashboardView } from '../src/components/DashboardView';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
 import { Footer } from '../src/components/Footer';
@@ -707,6 +708,89 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
         value: origSynth,
       });
     }
+  });
+
+  it('blocks context menu & DevTools shortcuts, locks UI when docked DevTools open, and preserves normal interactions', async () => {
+    // Helper coverage for blocked inspection keys vs allowed typing/shortcuts
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'F12' }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'I', ctrlKey: true, shiftKey: true }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'ˆ', code: 'KeyI', metaKey: true, altKey: true }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'j', ctrlKey: true, shiftKey: true }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, shiftKey: true }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'u', ctrlKey: true }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'u', metaKey: true, altKey: true }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }))).toBe(true);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 's', metaKey: true }))).toBe(true);
+
+    // Normal typing & Quick Jump / copy remain unaffected
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'a' }))).toBe(false);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true }))).toBe(false);
+    expect(isInspectionShortcut(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }))).toBe(false);
+
+    const origOuterW = window.outerWidth;
+    const origOuterH = window.outerHeight;
+    const origInnerW = window.innerWidth;
+    const origInnerH = window.innerHeight;
+
+    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 1024 });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
+    Object.defineProperty(window, 'outerHeight', { configurable: true, value: 768 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 768 });
+    expect(isDockedDevToolsOpen()).toBe(false);
+
+    const { unmount } = render(<App />);
+
+    // Wait for initial hydration tick
+    await screen.findByTestId('app-protection-wrapper');
+
+    // Context menu blocked globally
+    const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    document.dispatchEvent(ctxEvent);
+    expect(ctxEvent.defaultPrevented).toBe(true);
+
+    // F12 prevented globally
+    const f12Event = new KeyboardEvent('keydown', { key: 'F12', bubbles: true, cancelable: true });
+    window.dispatchEvent(f12Event);
+    expect(f12Event.defaultPrevented).toBe(true);
+
+    // Normal 'a' key NOT prevented
+    const normalKeyEvent = new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true });
+    window.dispatchEvent(normalKeyEvent);
+    expect(normalKeyEvent.defaultPrevented).toBe(false);
+
+    // Simulate docked DevTools opening horizontally (> 160px diff)
+    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 1400 });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1000 });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    expect(
+      screen.getByText(/Inspection & Developer Tools are disabled for this application/i)
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('app-protection-wrapper').className).toContain('blur-md');
+
+    // Simulate closing DevTools -> lock overlay disappears
+    Object.defineProperty(window, 'outerWidth', { configurable: true, value: 1000 });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    expect(
+      screen.queryByText(/Inspection & Developer Tools are disabled for this application/i)
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('app-protection-wrapper').className).not.toContain('blur-md');
+
+    // Unmount cleans up event listeners (no memory leak or lingering prevention)
+    unmount();
+    const afterUnmountCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    document.dispatchEvent(afterUnmountCtx);
+    expect(afterUnmountCtx.defaultPrevented).toBe(false);
+
+    Object.defineProperty(window, 'outerWidth', { configurable: true, value: origOuterW });
+    Object.defineProperty(window, 'outerHeight', { configurable: true, value: origOuterH });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerW });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerH });
   });
 });
 
