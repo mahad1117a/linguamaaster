@@ -1,0 +1,10 @@
+{
+  "name": "LinguaMaster",
+  "description": "LinguaMaster 4.0.1 — Every Language. From Zero to Fluent. Offline-first multilingual academy with complete writing systems, 2,300 words per language, Phrasebook, Speed Word Match, keyless online dictionary lookup, English & Urdu guidance, SM-2 revision, and Document Lab.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

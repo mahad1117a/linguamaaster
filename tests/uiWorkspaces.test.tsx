@@ -1,0 +1,628 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { DashboardView } from '../src/components/DashboardView';
+import { ErrorBoundary } from '../src/components/ErrorBoundary';
+import { Footer } from '../src/components/Footer';
+import { LearnWorkspace } from '../src/components/LearnWorkspace';
+import { MobileInstallModal } from '../src/components/MobileInstallModal';
+import { OnboardingWizard } from '../src/components/OnboardingWizard';
+import { PracticeCenterView } from '../src/components/PracticeCenterView';
+import { ProfileAndExportView } from '../src/components/ProfileAndExportView';
+import { QuickJumpModal } from '../src/components/QuickJumpModal';
+import { VocabularyAndRevisionView } from '../src/components/VocabularyAndRevisionView';
+import { getLocalDateKey } from '../src/utils/dateUtils';
+import { createDefaultState } from '../src/utils/indexedDbStore';
+import { calculateStudyStreak } from '../src/utils/studyMetrics';
+
+describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
+  it('completes OnboardingWizard steps including bilingual Urdu option', () => {
+    const def = createDefaultState();
+    const onComplete = vi.fn();
+    render(
+      <OnboardingWizard
+        profile={def.profile}
+        onComplete={onComplete}
+        onRunPlacementTest={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/Step 1 of 6/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText(/Bilal/i), { target: { value: 'Hamza' } });
+    fireEvent.click(screen.getByRole('button', { name: /Continue/i }));
+
+    expect(screen.getByText(/Choose your explanation language/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Urdu \+ English Bilingual/i));
+
+    // Advance steps 2 -> 6
+    for (let i = 0; i < 4; i++) {
+      fireEvent.click(screen.getByRole('button', { name: /Continue/i }));
+    }
+    fireEvent.click(screen.getByRole('button', { name: /Open My Academy/i }));
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(onComplete.mock.calls[0][0].name).toBe('Hamza');
+    expect(onComplete.mock.calls[0][0].explanationLang).toBe('ur');
+  });
+
+  it('renders RTL Urdu text on Dashboard when explanationLang is ur and supports Arabic language selection', () => {
+    const def = createDefaultState();
+    def.profile.activeLanguageId = 'ar';
+    def.profile.explanationLang = 'ur';
+    def.profile.onboardingCompleted = true;
+
+    render(
+      <DashboardView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        dailyStats={[]}
+        customPacks={[]}
+        onNavigate={vi.fn()}
+      />
+    );
+
+    const urduDesc = document.querySelector('[dir="rtl"]');
+    expect(urduDesc).not.toBeNull();
+    expect(screen.getAllByText(/Arabic \(العربية\)/i).length).toBeGreaterThan(0);
+    expect(screen.getByText(/CEFR A1 · Foundation/i)).toBeInTheDocument();
+    expect(screen.getByText(/CEFR B2 · Upper-Intermediate/i)).toBeInTheDocument();
+    // Single-language Home isolation: other languages must NOT appear on Home
+    expect(screen.queryByText(/All 15 Supported Languages/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/French · Français/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Japanese · 日本語/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/German · Deutsch/i)).not.toBeInTheDocument();
+  });
+
+  it('filters vocabulary, displays saved difficult words, and lets users remove them', () => {
+    const def = createDefaultState();
+    def.profile.difficultWords = ['Entschuldigung, wo ist der Bahnhof?'];
+    const onRemoveDifficult = vi.fn();
+
+    render(
+      <VocabularyAndRevisionView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        customPacks={[]}
+        onToggleBookmark={vi.fn()}
+        onAddToCollection={vi.fn()}
+        onCreateCollection={vi.fn()}
+        onAddToRevision={vi.fn()}
+        onReviewCard={vi.fn()}
+        onClearMistake={vi.fn()}
+        onRemoveDifficultWord={onRemoveDifficult}
+      />
+    );
+
+    // Search filter narrows results
+    fireEvent.change(screen.getByPlaceholderText(/Search word/i), { target: { value: 'Bahnhof' } });
+    expect(screen.getAllByText(/Bahnhof/i).length).toBeGreaterThan(0);
+
+    // Switch to Weak & Difficult tab
+    fireEvent.click(screen.getByRole('button', { name: /Weak & Difficult/i }));
+    expect(screen.getByText(/Entschuldigung, wo ist der Bahnhof\?/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle(/Remove from difficult list/i));
+    expect(onRemoveDifficult).toHaveBeenCalledWith('Entschuldigung, wo ist der Bahnhof?');
+  });
+
+  it('strictly isolates difficult words and bookmarks per active language', () => {
+    const def = createDefaultState();
+    def.profile.activeLanguageId = 'fr';
+    def.profile.difficultWordsByLanguage = {
+      de: ['Entschuldigung, wo ist der Bahnhof?'],
+    };
+    def.profile.bookmarks = ['de-v-bahnhof'];
+
+    render(
+      <VocabularyAndRevisionView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        customPacks={[]}
+        onToggleBookmark={vi.fn()}
+        onAddToCollection={vi.fn()}
+        onCreateCollection={vi.fn()}
+        onAddToRevision={vi.fn()}
+        onReviewCard={vi.fn()}
+        onClearMistake={vi.fn()}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /Bookmarked \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Saved Difficult \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Weak & Difficult \(0\)/i })).toBeInTheDocument();
+    expect(screen.queryByText(/Bahnhof/i)).not.toBeInTheDocument();
+  });
+
+  it('ensures LearnWorkspace Alphabet Test always renders a solveable option even for late-alphabet targets', () => {
+    const def = createDefaultState();
+    def.profile.activeLanguageId = 'ja';
+    const onCompleteLesson = vi.fn();
+    // Force Math.random to select near end of 70-character Japanese alphabet
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.9);
+
+    try {
+      render(
+        <LearnWorkspace
+          profile={def.profile}
+          initialSubTab="alphabet"
+          onCompleteLesson={onCompleteLesson}
+          onRecordMistake={vi.fn()}
+          onSaveDifficultWord={vi.fn()}
+          onLogStudyMinutes={vi.fn()}
+        />
+      );
+
+      expect(screen.getByRole('button', { name: /Letter Sound/i })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /Alphabet Test/i }));
+      expect(screen.getByText(/Interactive Alphabet Recognition Test/i)).toBeInTheDocument();
+
+      // One of the 6 option buttons must match the chosen target and trigger Correct!
+      const optionButtons = screen
+        .getAllByRole('button')
+        .filter((b) => b.className.includes('text-center') && b.className.includes('p-4'));
+      expect(optionButtons.length).toBe(6);
+
+      let foundCorrect = false;
+      for (const btn of optionButtons) {
+        fireEvent.click(btn);
+        if (screen.queryByText(/Correct!/i)) {
+          foundCorrect = true;
+          break;
+        }
+      }
+      expect(foundCorrect).toBe(true);
+      expect(onCompleteLesson).toHaveBeenCalledWith('alpha-ja', 'lesson');
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('speaks the Arabic letter sound (not the example word) when tapping an Arabic alphabet tile', () => {
+    const def = createDefaultState();
+    def.profile.activeLanguageId = 'ar';
+    const spokenTexts: string[] = [];
+
+    const origSynth = window.speechSynthesis;
+    const origUtterance = globalThis.SpeechSynthesisUtterance;
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: {
+        cancel: vi.fn(),
+        speak: vi.fn((utt: { text: string }) => spokenTexts.push(utt.text)),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        getVoices: () => [{ name: 'Arabic Test', lang: 'ar-SA', localService: true }],
+        onvoiceschanged: null,
+      },
+    });
+    globalThis.SpeechSynthesisUtterance = class {
+      text: string;
+      lang = '';
+      rate = 1;
+      voice: unknown = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    } as unknown as typeof SpeechSynthesisUtterance;
+
+    try {
+      render(
+        <LearnWorkspace
+          profile={def.profile}
+          initialSubTab="alphabet"
+          onCompleteLesson={vi.fn()}
+          onRecordMistake={vi.fn()}
+          onSaveDifficultWord={vi.fn()}
+          onLogStudyMinutes={vi.fn()}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Baa \(باء\)/i }));
+      expect(spokenTexts[spokenTexts.length - 1]).toBe('بَاء');
+
+      fireEvent.click(screen.getByRole('button', { name: /Hear Word/i }));
+      expect(spokenTexts[spokenTexts.length - 1]).toBe('بَيْت');
+    } finally {
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: origSynth,
+      });
+      globalThis.SpeechSynthesisUtterance = origUtterance;
+    }
+  });
+
+  it('disables blank submissions in PracticeCenterView and logs mistakes when wrong', () => {
+    const def = createDefaultState();
+    const onRecordMistake = vi.fn();
+    const onRecordPracticeResult = vi.fn();
+
+    render(
+      <PracticeCenterView
+        profile={def.profile}
+        onPassExam={vi.fn()}
+        onCompletePlacement={vi.fn()}
+        onRecordPracticeResult={onRecordPracticeResult}
+        onRecordMistake={onRecordMistake}
+      />
+    );
+
+    const checkBtn = screen.getByRole('button', { name: /Check Answer/i });
+    expect(checkBtn).toBeDisabled();
+
+    // Pick wrong answer on first MCQ ("das Gift")
+    fireEvent.click(screen.getByRole('button', { name: /Present \/ Birthday gift/i }));
+    expect(checkBtn).not.toBeDisabled();
+    fireEvent.click(checkBtn);
+
+    expect(onRecordPracticeResult).toHaveBeenCalledWith(false, 2);
+    expect(onRecordMistake).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Correct Answer: Poison/i)).toBeInTheDocument();
+  });
+
+  it('prompts for explicit confirmation before restoring a backup JSON in ProfileAndExportView', async () => {
+    const def = createDefaultState();
+    const onRestoreBackup = vi.fn();
+
+    render(
+      <ProfileAndExportView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        dailyStats={[]}
+        packStatuses={def.packStatuses}
+        customPacks={[]}
+        onUpdateProfile={vi.fn()}
+        onUpdatePackStatus={vi.fn()}
+        onImportCustomPack={vi.fn()}
+        onRestoreBackup={onRestoreBackup}
+        onResetAllProgress={vi.fn()}
+        onReopenOnboarding={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Backup & Privacy/i }));
+    const backupJson = JSON.stringify({
+      schemaVersion: 1,
+      exportedAt: '2026-05-01T00:00:00Z',
+      profile: { ...def.profile, name: 'Zainab' },
+      revisions: [],
+      mistakes: [],
+      dailyStats: [],
+      packStatuses: def.packStatuses,
+      customPacks: [],
+    });
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = new File([backupJson], 'backup.json', { type: 'application/json' });
+    Object.defineProperty(file, 'text', { value: async () => backupJson });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    // Confirmation dialog appears first, NOT immediate overwrite
+    expect(await screen.findByText(/Confirm Backup Restore/i)).toBeInTheDocument();
+    expect(onRestoreBackup).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Restore Backup/i }));
+    expect(onRestoreBackup).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports Flashcards, CSV export, and keyless Online Lookup tabs in VocabularyAndRevisionView', () => {
+    const def = createDefaultState();
+    def.profile.activeLanguageId = 'ar';
+
+    render(
+      <VocabularyAndRevisionView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        customPacks={[]}
+        onToggleBookmark={vi.fn()}
+        onAddToCollection={vi.fn()}
+        onCreateCollection={vi.fn()}
+        onAddToRevision={vi.fn()}
+        onReviewCard={vi.fn()}
+        onClearMistake={vi.fn()}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /Export CSV/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Flashcards$/i }));
+    expect(screen.getByRole('button', { name: /Shuffle Deck/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Reveal Meaning/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Online Lookup \(Free\)/i }));
+    expect(screen.getByText(/Live Internet Dictionary & Translator/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Search Net Free/i })).toBeInTheDocument();
+  });
+
+  it('allows interactive Arabic Harakat syllable combination and switches PracticeCenterView to vocab-drill mode', () => {
+    const def = createDefaultState();
+    def.profile.activeLanguageId = 'ar';
+    const spokenTexts: string[] = [];
+
+    const origSynth = window.speechSynthesis;
+    const origUtterance = globalThis.SpeechSynthesisUtterance;
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: {
+        cancel: vi.fn(),
+        speak: vi.fn((utt: { text: string }) => spokenTexts.push(utt.text)),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        getVoices: () => [{ name: 'Arabic Test', lang: 'ar-SA', localService: true }],
+        onvoiceschanged: null,
+      },
+    });
+    globalThis.SpeechSynthesisUtterance = class {
+      text: string;
+      lang = '';
+      rate = 1;
+      voice: unknown = null;
+      constructor(t: string) {
+        this.text = t;
+      }
+    } as unknown as typeof SpeechSynthesisUtterance;
+
+    try {
+      render(
+        <LearnWorkspace
+          profile={def.profile}
+          initialSubTab="alphabet"
+          onCompleteLesson={vi.fn()}
+          onRecordMistake={vi.fn()}
+          onSaveDifficultWord={vi.fn()}
+          onLogStudyMinutes={vi.fn()}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: /Baa \(باء\)/i }));
+      fireEvent.click(screen.getByRole('button', { name: /Kasra \(ـِ\)/i }));
+      expect(spokenTexts[spokenTexts.length - 1]).toBe('ب\u0650');
+    } finally {
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: origSynth,
+      });
+      globalThis.SpeechSynthesisUtterance = origUtterance;
+    }
+
+    render(
+      <PracticeCenterView
+        profile={def.profile}
+        onPassExam={vi.fn()}
+        onCompletePlacement={vi.fn()}
+        onRecordPracticeResult={vi.fn()}
+        onRecordMistake={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Vocab Quiz/i }));
+    expect(screen.getByText(/Live Quiz Options/i)).toBeInTheDocument();
+  });
+
+  it('computes real Study Streaks, renders Dashboard Checklist, Phrasebook, Speed Word Match, and QuickJumpModal (v4.0.1)', () => {
+    const today = getLocalDateKey(new Date('2026-05-10T12:00:00'));
+    const yesterday = getLocalDateKey(new Date('2026-05-09T12:00:00'));
+    const twoDaysAgo = getLocalDateKey(new Date('2026-05-08T12:00:00'));
+    const streak = calculateStudyStreak(
+      [
+        { date: today, minutesStudied: 15, exercisesCompleted: 2, correctCount: 2, totalAttempts: 2, wordsReviewed: 3 },
+        { date: yesterday, minutesStudied: 20, exercisesCompleted: 3, correctCount: 3, totalAttempts: 3, wordsReviewed: 2 },
+        { date: twoDaysAgo, minutesStudied: 10, exercisesCompleted: 1, correctCount: 1, totalAttempts: 1, wordsReviewed: 0 },
+      ],
+      today
+    );
+    expect(streak).toBe(3);
+
+    const def = createDefaultState();
+    def.profile.onboardingCompleted = true;
+    render(
+      <DashboardView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        dailyStats={[]}
+        customPacks={[]}
+        onNavigate={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/Today's Guided Study Checklist/i)).toBeInTheDocument();
+    expect(screen.getByText(/Speed Word Match Game/i)).toBeInTheDocument();
+
+    // Survival Phrasebook tab inside LearnWorkspace
+    render(
+      <LearnWorkspace
+        profile={def.profile}
+        initialSubTab="phrasebook"
+        onCompleteLesson={vi.fn()}
+        onRecordMistake={vi.fn()}
+        onSaveDifficultWord={vi.fn()}
+        onLogStudyMinutes={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/Everyday Survival Phrasebook/i)).toBeInTheDocument();
+
+    // Speed Word Match mode in PracticeCenterView
+    render(
+      <PracticeCenterView
+        profile={def.profile}
+        initialMode="vocab-match"
+        onPassExam={vi.fn()}
+        onCompletePlacement={vi.fn()}
+        onRecordPracticeResult={vi.fn()}
+        onRecordMistake={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/Speed Word Match Options/i)).toBeInTheDocument();
+
+    // QuickJumpModal search & close
+    const onSwitchLang = vi.fn();
+    render(
+      <QuickJumpModal
+        open={true}
+        activeLanguageId="de"
+        customPacks={[]}
+        onClose={vi.fn()}
+        onNavigate={vi.fn()}
+        onSwitchLanguage={onSwitchLang}
+        onAddToRevision={vi.fn()}
+      />
+    );
+    fireEvent.change(screen.getByPlaceholderText(/Jump anywhere or search/i), {
+      target: { value: 'Japanese' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Japanese \(日本語\)/i }));
+    expect(onSwitchLang).toHaveBeenCalledWith('ja');
+  });
+
+  it('isolates selected language on Home and unlocks 15-mode practice & A1-B2 exams for non-German languages', () => {
+    const def = createDefaultState();
+    def.profile.onboardingCompleted = true;
+    def.profile.activeLanguageId = 'fr';
+
+    const { unmount } = render(
+      <DashboardView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        dailyStats={[]}
+        customPacks={[]}
+        onNavigate={vi.fn()}
+      />
+    );
+
+    expect(screen.getAllByText(/French \(Français\)/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Arabic · العربية/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Spanish · Español/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/German · Deutsch/i)).not.toBeInTheDocument();
+    unmount();
+
+    render(
+      <PracticeCenterView
+        profile={def.profile}
+        onPassExam={vi.fn()}
+        onCompletePlacement={vi.fn()}
+        onRecordPracticeResult={vi.fn()}
+        onRecordMistake={vi.fn()}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: /A1 Exam/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /A2 Exam/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /B1 Exam/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /B2 Exam/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /10\. Flashcards/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /15\. Sentence Formation/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /B2 Exam/i }));
+    expect(screen.getByText(/CEFR B2/i)).toBeInTheDocument();
+  });
+
+  it('renders MobileInstallModal with 1-tap PWA install and Android APK Wrapper download options', () => {
+    const onInstallPwa = vi.fn().mockResolvedValue(true);
+    const { unmount } = render(
+      <MobileInstallModal
+        open={true}
+        onClose={vi.fn()}
+        isInstallable={true}
+        isInstalled={false}
+        isIOS={false}
+        onInstallPwa={onInstallPwa}
+      />
+    );
+
+    expect(screen.getByText(/Install LinguaMaster on Mobile \/ Get APK/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Download APK Wrapper Project \(\.zip\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Copy App URL for PWABuilder/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Install App on This Device/i }));
+    expect(onInstallPwa).toHaveBeenCalledTimes(1);
+    unmount();
+
+    const def = createDefaultState();
+    render(
+      <ProfileAndExportView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        dailyStats={[]}
+        packStatuses={def.packStatuses}
+        customPacks={[]}
+        onUpdateProfile={vi.fn()}
+        onUpdatePackStatus={vi.fn()}
+        onImportCustomPack={vi.fn()}
+        onRestoreBackup={vi.fn()}
+        onResetAllProgress={vi.fn()}
+        onReopenOnboarding={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Android & APK Export/i }));
+    expect(screen.getByRole('button', { name: /Download APK Wrapper \(\.zip\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Download Kotlin Project \(\.zip\)/i })).toBeInTheDocument();
+  });
+
+  it('catches runtime render errors in ErrorBoundary and omits removed backup reminder / pack badge on Dashboard', () => {
+    const def = createDefaultState();
+    def.profile.onboardingCompleted = true;
+    def.profile.lastBackupAt = undefined;
+    def.dailyStats = [
+      {
+        date: getLocalDateKey(),
+        minutesStudied: 15,
+        exercisesCompleted: 2,
+        correctCount: 2,
+        totalAttempts: 2,
+        wordsReviewed: 3,
+      },
+    ];
+
+    render(
+      <DashboardView
+        profile={def.profile}
+        revisions={[]}
+        mistakes={[]}
+        dailyStats={def.dailyStats}
+        customPacks={[]}
+        onNavigate={vi.fn()}
+      />
+    );
+    expect(screen.queryByText(/Back up JSON/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Cached Offline/i)).not.toBeInTheDocument();
+
+    const Thrower = ({ shouldThrow }: { shouldThrow: boolean }) => {
+      if (shouldThrow) throw new Error('Simulated crash');
+      return <div>Recovered Content</div>;
+    };
+
+    const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onReset = vi.fn();
+    try {
+      const { rerender } = render(
+        <ErrorBoundary onReset={onReset}>
+          <Thrower shouldThrow={true} />
+        </ErrorBoundary>
+      );
+      expect(screen.getByText(/Workspace Recovered Cleanly/i)).toBeInTheDocument();
+      expect(screen.getByText(/Simulated crash/i)).toBeInTheDocument();
+
+      rerender(
+        <ErrorBoundary onReset={onReset}>
+          <Thrower shouldThrow={false} />
+        </ErrorBoundary>
+      );
+      fireEvent.click(screen.getByRole('button', { name: /Reload Workspace/i }));
+      expect(onReset).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/Recovered Content/i)).toBeInTheDocument();
+    } finally {
+      consoleErr.mockRestore();
+    }
+
+    render(<Footer />);
+    expect(screen.getByText(/Created by Mahad Hussain/i)).toBeInTheDocument();
+    const mailLink = screen.getByRole('link', { name: /mahad59632@gmail\.com/i });
+    expect(mailLink).toHaveAttribute('href', 'mailto:mahad59632@gmail.com');
+  });
+});
+
+

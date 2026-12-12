@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#0F294A" />
+  <!-- Subtle Globe Grid -->
+  <circle cx="32" cy="30" r="18" stroke="#1D4ED8" stroke-width="1.5" opacity="0.55" />
+  <ellipse cx="32" cy="30" rx="9" ry="18" stroke="#14B8A6" stroke-width="1.25" opacity="0.6" />
+  <path d="M15 30H49M18 22H46M18 38H46" stroke="#1D4ED8" stroke-width="1.2" opacity="0.45" />
+  <!-- Open Book -->
+  <path d="M14 27C14 24.8 15.8 23 18 23H30C31.1 23 32 23.9 32 25V46C32 44.9 31.1 44 30 44H18C15.8 44 14 42.2 14 40V27Z" fill="#FFFFFF" />
+  <path d="M50 27C50 24.8 48.2 23 46 23H34C32.9 23 32 23.9 32 25V46C32 44.9 32.9 44 34 44H46C48.2 44 50 42.2 50 40V27Z" fill="#E2E8F0" />
+  <path d="M19 29H27M19 34H27M37 29H45M37 34H45" stroke="#0F294A" stroke-width="2" stroke-linecap="round" />
+  <!-- Speech Bubble Accent -->
+  <path d="M38 11H50C52.2 11 54 12.8 54 15V21C54 23.2 52.2 25 50 25H44L39 29V25H38C35.8 25 34 23.2 34 21V15C34 12.8 35.8 11 38 11Z" fill="#0D9488" />
+  <circle cx="40.5" cy="18" r="1.3" fill="#FFFFFF" />
+  <circle cx="44.5" cy="18" r="1.3" fill="#FFFFFF" />
+  <circle cx="48.5" cy="18" r="1.3" fill="#FFFFFF" />
+</svg>
