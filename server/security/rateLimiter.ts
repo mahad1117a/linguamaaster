@@ -4,8 +4,28 @@ export interface RateLimitDecision {
   remaining: number;
   retryAfterSeconds: number;
   resetAtMs: number;
+  layer?: string;
 }
 
+export interface RateLimitLayerSpec {
+  layer: string;
+  key: string;
+  limit: number;
+  windowMs: number;
+}
+
+export interface LayeredRateLimitResult {
+  allowed: boolean;
+  decision: RateLimitDecision;
+  deniedLayer?: string;
+}
+
+/**
+ * Storage abstraction for rate limiting.
+ * Default implementation uses bounded in-memory sliding-window buckets.
+ * In horizontally scaled / multi-instance deployments, swap this interface
+ * for a shared store (e.g. Redis / Upstash atomic Lua sliding window).
+ */
 export interface RateLimitStore {
   consume(key: string, limit: number, windowMs: number, now?: number): RateLimitDecision;
   prune(windowMs: number, now?: number): void;
@@ -61,6 +81,47 @@ export class BoundedMemoryRateLimitStore implements RateLimitStore {
     };
   }
 
+  /**
+   * Evaluates independent stacked rate-limit layers (e.g. IP + Session + Endpoint + Global).
+   * Pre-checks all layers first so a request blocked on an outer layer does not fail silently,
+   * and rejects as soon as ANY layer is exhausted.
+   */
+  consumeLayered(layers: RateLimitLayerSpec[], now = Date.now()): LayeredRateLimitResult {
+    if (layers.length === 0) {
+      return {
+        allowed: true,
+        decision: {
+          allowed: true,
+          limit: 0,
+          remaining: 0,
+          retryAfterSeconds: 0,
+          resetAtMs: now,
+        },
+      };
+    }
+
+    let tightestAllowed: RateLimitDecision | null = null;
+    for (const spec of layers) {
+      const res = this.consume(spec.key, spec.limit, spec.windowMs, now);
+      res.layer = spec.layer;
+      if (!res.allowed) {
+        return {
+          allowed: false,
+          decision: res,
+          deniedLayer: spec.layer,
+        };
+      }
+      if (!tightestAllowed || res.remaining < tightestAllowed.remaining) {
+        tightestAllowed = res;
+      }
+    }
+
+    return {
+      allowed: true,
+      decision: tightestAllowed!,
+    };
+  }
+
   prune(windowMs: number, now = Date.now()): void {
     const cutoff = now - windowMs;
     for (const [key, entry] of this.buckets.entries()) {
@@ -69,6 +130,10 @@ export class BoundedMemoryRateLimitStore implements RateLimitStore {
         this.buckets.delete(key);
       }
     }
+  }
+
+  get size(): number {
+    return this.buckets.size;
   }
 
   private evictOldest(windowMs: number, now: number): void {
@@ -84,6 +149,31 @@ export class BoundedMemoryRateLimitStore implements RateLimitStore {
       if (removed >= toRemove) break;
     }
   }
+}
+
+export function parseTrustedProxySetting(
+  rawValue: string | undefined
+): boolean | number | string | string[] {
+  const trimmed = rawValue?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'false') {
+    return false;
+  }
+  if (trimmed === 'true') {
+    // Require explicit hop count or named subnets rather than unconstrained true
+    return 1;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    return hops > 0 ? hops : false;
+  }
+  const parts = trimmed
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 1) {
+    return parts[0];
+  }
+  return parts.length > 0 ? parts : false;
 }
 
 export class ConcurrencyLimiter {

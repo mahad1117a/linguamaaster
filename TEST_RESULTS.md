@@ -1,59 +1,50 @@
-# LinguaMaster Security & Regression Test Results
+# LinguaMaster Security & Regression Test Results (V7)
 
 **Execution Date:** 2026-12-12
 **Test Runner:** Vitest `v4.1.12` (`npm test` -> `vitest run`)
-**TypeScript Check:** `npx tsc --noEmit --noUnusedLocals --noUnusedParameters`
+**TypeScript Strict Check:** `npx tsc --noEmit --noUnusedLocals --noUnusedParameters`
 **Production Build:** `npm run build` (`vite build`)
 
 ---
 
-## 1. Command Summary
+## 1. Command Verification Summary
 
 | Check | Command | Outcome | Notes |
 |---|---|---|---|
-| TypeScript Strict Check | `npx tsc --noEmit --noUnusedLocals --noUnusedParameters` | **Passed (0 errors)** | Covers frontend (`src/*`), backend (`server.ts`, `server/*`), and tests (`tests/*`) |
-| Test Suite | `npm test` (`vitest run`) | **Passed (5 files / 40 tests)** | 0 failures, 0 skipped tests |
-| Production Bundle | `npm run build` (`vite build`) | **Passed (1.45s)** | Built `dist/index.html` and code-split JS/CSS chunks |
-| Dependency Audit | `bun audit` | **0 Critical** | 3 unreachable transitive advisories inside `exceljs@4.4.0` documented |
+| TypeScript Strict Check | `npx tsc --noEmit --noUnusedLocals --noUnusedParameters` | **Passed (0 errors)** | Covers `src/*`, `server.ts`, `server/*`, `tests/*` |
+| Lint Script | `npm run lint` (`tsc --noEmit`) | **Passed (0 errors)** | Clean pass |
+| Test Suite | `npm test` (`vitest run`) | **Passed (6 files / 48 tests)** | 0 failures, 0 skipped tests (18.60s total) |
+| Dependency Audit | `bun audit --audit-level=moderate` | **Passed (0 vulnerabilities)** | 390 packages checked; 0 critical, 0 high, 0 moderate |
+| Production Bundle | `npm run build` (`vite build`) | **Passed (1.33s)** | Generated `dist/index.html` and code-split JS/CSS chunks |
 
 ---
 
-## 2. Test Suite Breakdown
+## 2. Test Suite Breakdown (48 / 48 Passing)
 
-1. **`tests/backendAndDocuments.test.ts` (7 tests — Node + Supertest)**
-   - Health check, Helmet CSP (`frame-ancestors`), `X-Content-Type-Options`, `X-Request-Id`, AI provider status + `X-CSRF-Token` bootstrap.
-   - PDF, DOCX (with tables), XLSX (via `ExcelJS`), and PPTX extraction + grounded Q&A + session document deletion.
-   - Document ownership & session security: unauthenticated (`401`), missing CSRF (`403`), cross-session Q&A/delete (`403`), expired document (`404`), expired session (`401`).
-   - File & payload validation: missing file (`400`), spoofed PDF magic signature (`400`), encrypted OOXML (`422`), Zip Slip path traversal (`422`), DEFLATE ZIP expansion bomb rejection, `125`-page PDF rejection (`422`), `> 15 MB` upload (`413`), malformed `fallbackDocument` (`400`).
-   - API controls: untrusted CORS (`403`), wrong `Content-Type` (`415`), rate-limit `429` + `Retry-After` + window expiration recovery.
-   - SSRF guard blocking metadata/private/loopback IPs (`169.254.169.254`, `10.0.0.5`, `127.0.0.1` when disallowed, `ftp://`, embedded creds) while permitting explicit `LOCAL_AI_URL` loopback.
-   - Public API endpoints (`/api/vocab/status`, `/api/public-apis/catalog`, `/api/vocab/countries`, `/api/public-apis/ping`, `/api/tts`, `/api/vocab/translate-sentence`) + `sanitizeSafeExternalMediaUrl`.
-   - Mocked upstream fault-injection test verifying malformed JSON responses fall back cleanly to offline pack & `DEFAULT_COUNTRY_DATA`.
+1. **`tests/securityV7.test.ts` (8 tests — Security V7 Penetration & Hardening Suite)**
+   - **#1 Worker Hard Termination:** Spawns real `node:worker_threads` worker running a `5000ms` CPU spin, terminates cleanly near `50ms` timeout (`< 1.5s`), repeats timeout + `AbortSignal` cancellation without wedging worker pool, then succeeds on clean `.docx` extraction.
+   - **#2 Concurrency Holding Until Worker Exit:** Verifies `maxConcurrentExtractions: 1` holds slot during worker execution/timeout (`422`/`503`) and cleanly frees slot once terminated.
+   - **#3 Session Abuse, Session Rotation & Proxy Spoofing:** Verifies cookie-less `GET /api/session` & `POST /api/session` trigger `429` + `Retry-After` despite changing `X-Forwarded-For`; verifies 5 rotated sessions from the same IP stay blocked by independent IP layer (`429`); verifies explicit `trustProxy: 1` separates forwarded IPs.
+   - **#4 Global Expensive Limit & Bucket Pruning:** Verifies `globalExpensiveLimitMax` blocks combined multi-IP/multi-session expensive requests (`429`) and `BoundedMemoryRateLimitStore.prune()` clears expired entries (`size: 2 -> 0`).
+   - **#5 DNS-Pinned SSRF, Mixed DNS, Redirects & Stream Caps:** Verifies `::ffff:7f00:1`, `::ffff:a9fe:a9fe`, `fc00::1`, `fd12::`, `fe80::1`; blocks mixed public+private DNS `[93.184.216.34, 127.0.0.1]`; verifies single DNS lookup count (`1`) pinning socket against simulated rebinding flip; blocks redirects by default (`maxRedirects: 0`) AND blocks redirect hops pointing to `169.254.169.254` when `maxRedirects: 2`; destroys stream when exceeding `maxBytes: 128`.
+   - **#6 Tightened Production CSP & `frame-ancestors`:** Confirms `'self' https://aistudio.google.com` + validated `ALLOWED_FRAME_ANCESTORS`, rejects wildcards (`https://*.google.com`, `https://*.googleusercontent.com`, `https://*.evil.com`), confirms `script-src 'self'`, `frame-src 'none'`, and HSTS (`max-age=31536000`).
+   - **#7 ExcelJS Post-Override Regression:** Exercises workbook creation with conditional formatting (`uuidv4`) + extraction (`Sheet: Vocabulary`, `كِتَاب | Book`).
+   - **#8 CI Workflow Verification:** Asserts `.github/workflows/ci.yml` includes `contents: read`, `--frozen-lockfile`, `tsc --noEmit`, `npm run lint`, `npm test`, `bun audit`, `npm run build`, `gitleaks`, and zero `continue-on-error: true`.
 
-2. **`tests/storageAndBackup.test.ts` (4 tests — jsdom)**
-   - State v1 -> v2 migration preserving progress, completed grammar, passed exams, and SM-2 revisions.
-   - Corrupt `localStorage` JSON recovery with user notice.
-   - Custom pack validation rejecting script payloads, empty vocabulary, `> 5 MB` packs, and stripping `__proto__` prototype keys.
-   - Backup validation rejecting `> 10 MB` payloads, unsupported `schemaVersion`, and malformed `revisions` arrays.
+2. **`tests/backendAndDocuments.test.ts` (7 tests — Node + Supertest)**
+   - Health, Helmet CSP, `X-Request-Id`, AI status & CSRF bootstrap.
+   - PDF, DOCX (with tables), XLSX, PPTX extraction + grounded Q&A + session document deletion.
+   - Ownership & CSRF (`401`/`403`/`404` on TTL expiry), spoofed magic bytes (`400`), encrypted OOXML (`422`), ZIP traversal (`422`), DEFLATE expansion bomb, 125-page PDF (`422`), `> 15 MB` upload (`413`), malformed `fallbackDocument` (`400`).
+   - CORS (`403`), `Content-Type` (`415`), `429` + `Retry-After` recovery, public API routes, `sanitizeSafeExternalMediaUrl`, and `OnlineVocabService` malformed JSON offline fallback.
 
 3. **`tests/uiWorkspaces.test.tsx` (17 tests — jsdom + Testing Library)**
-   - Onboarding wizard (6 steps + Urdu bilingual toggle).
-   - Dashboard RTL Urdu layout, Arabic selection, single-language isolation, study streaks, guided checklist.
-   - Vocabulary filtering, difficult word isolation per language, Flashcards, CSV export, Online Lookup tab.
-   - LearnWorkspace Alphabet Test, Arabic letter sound normalization & Harakat syllable combination, 3-tier TTS fallback chain, German static pronunciation layout (zero CLS) & `javascript:` URL blocking.
-   - PracticeCenterView blank-submission guard, mistake logging, 15-mode practice & A1–B2 exams.
-   - ProfileAndExportView backup restore confirmation modal & Android/APK export tabs.
-   - `ErrorBoundary` recovery and `Footer` attribution.
-   - Unblocked normal inspection/right-click + escaped XSS payload (`<img src=x onerror=alert(1)>`) rendering verification.
+   - Onboarding, RTL Urdu layout, single-language isolation, Vocabulary/Revision, LearnWorkspace Alphabet Test, Arabic harakat/letter TTS, static German pronunciation layout (zero CLS), `javascript:` URL blocking, PracticeCenterView, ProfileAndExportView, ErrorBoundary, Footer, and XSS string escaping.
 
-4. **`tests/curriculumAndRtl.test.ts` (8 tests)**
-   - All 15 languages, A1–B2 grammar, reading, dialogue, writing tracks, and 2,000+ isolated vocabulary entries per language on disk.
-
-5. **`tests/sm2.test.ts` (4 tests)**
-   - SM-2 ease factor, interval scheduling, lapse reset, and deduplication logic.
+4. **`tests/curriculumAndRtl.test.ts` (8 tests)** — 15 languages, A1–B2 tracks, 2,000+ isolated vocabulary entries per language.
+5. **`tests/storageAndBackup.test.ts` (4 tests)** — v1->v2 migration, corrupt storage recovery, `> 5 MB`/`> 10 MB` rejection, prototype-key stripping.
+6. **`tests/sm2.test.ts` (4 tests)** — SM-2 ease factor, interval scheduling, lapse reset, deduplication.
 
 ---
 
 ## 3. Honest Testing Scope Note
-- `/api/tts` live audio stream test accepts `[200, 503]` depending on container outbound connectivity; fallback paths were explicitly verified with `fetch` mocking in `OnlineVocabService` tests.
-- All tests ran locally in Vitest (`node` and `jsdom` environments); live multi-instance horizontal scaling with Redis was not provisioned in this single-container workspace.
+- `/api/tts` live audio stream test accepts `[200, 503]` depending on container outbound connectivity; external fault fallback was deterministically tested via injected `SafeFetchLike` mocks, and SSRF pinning/redirects were exercised against a real local `node:http` server + deterministic DNS test hooks.

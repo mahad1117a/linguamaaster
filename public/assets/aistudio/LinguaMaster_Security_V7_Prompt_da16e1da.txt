@@ -1,0 +1,762 @@
+LINGUAMASTER SECURITY V7
+
+Final Security Corrections, Advanced Hardening & Production Verification
+
+Project: LinguaMaster
+GitHub Repository: https://github.com/mahad1117a/linguamaaster.git
+Website: https://linguamaaster.ai.studio/
+Current Architecture: React + TypeScript + Vite + Express + Node.js + IndexedDB
+
+---
+
+1. YOUR ROLE
+
+Act as a senior application security engineer, penetration-testing specialist, backend architect, API security engineer, DevSecOps engineer and full-stack developer.
+
+Your task is to perform the next security improvement phase of the EXISTING LinguaMaster application.
+
+Security V6 has already implemented substantial security improvements. Do not repeat the entire previous implementation unnecessarily.
+
+Your job is to inspect the latest repository, verify the existing security implementation, identify remaining weaknesses and implement the required corrections.
+
+IMPORTANT: This is a corrective security update, not a new application development project.
+
+Do not replace the application or remove existing functionality.
+
+2. FIRST: INSPECT THE LATEST SOURCE CODE
+
+Before editing, inspect the latest repository and its current branch.
+
+Inspect at minimum:
+
+- server.ts
+- server/documents/extractor.ts
+- server/security/sessionAuth.ts
+- server/security/rateLimiter.ts
+- server/security/ssrfGuard.ts
+- server/security/envCheck.ts
+- server/security/fallbackSchema.ts
+- server/ai/providers/
+- server/tts/
+- package.json
+- bun.lock
+- tests/
+- SECURITY.md
+- SECURITY_AUDIT_REPORT.md
+- API_INTEGRATION_REPORT.md
+- DEPENDENCY_AUDIT_REPORT.md
+- TEST_RESULTS.md
+- DEPLOYMENT_SECURITY_CHECKLIST.md
+
+Also inspect any related files imported by these modules.
+
+Verify the existing implementation before changing it.
+
+Do not assume the previous security report is completely accurate. Confirm every issue against the actual source code.
+
+3. CRITICAL FIX: DOCUMENT EXTRACTION TIMEOUT
+
+Priority: High
+
+File:
+
+server/documents/extractor.ts
+
+The previous review identified a possible problem with Promise.race() being used for extraction timeouts.
+
+A timeout returned by Promise.race() does not automatically terminate the underlying extraction operation.
+
+This could allow PDF or Office document processing to continue after the timeout response has been returned.
+
+It may also allow concurrency limits to be released while the original operation is still running.
+
+Implement a reliable solution.
+
+Requirements:
+
+1. Investigate all PDF extraction functions.
+2. Investigate DOCX, PPTX and XLSX extraction.
+3. Identify every asynchronous processing operation.
+4. Use AbortController or native parser cancellation where supported.
+5. Use worker threads or isolated processes for parsers that cannot be safely cancelled.
+6. Ensure timed-out work is actually terminated where possible.
+7. Do not release concurrency slots until the underlying operation has stopped.
+8. Prevent abandoned extraction operations.
+9. Clean temporary files and resources.
+10. Enforce memory and processing limits.
+11. Prevent multiple simultaneous expensive extraction operations from exhausting server resources.
+
+Do not merely add another Promise.race() timeout.
+
+Add tests that verify:
+
+- Normal PDF extraction.
+- Normal Office document extraction.
+- Extraction timeout.
+- Actual cancellation or termination.
+- Concurrency slot cleanup.
+- Temporary file cleanup.
+- Repeated timeout requests.
+- Server stability under multiple extraction requests.
+
+Preserve all existing document formats and functionality.
+
+4. CRITICAL FIX: RATE-LIMITING BYPASS THROUGH NEW SESSIONS
+
+Priority: High
+
+Inspect:
+
+server.ts
+
+server/security/rateLimiter.ts
+
+The previous review identified a possible weakness: anonymous clients may create multiple sessions and reset session-based request limits.
+
+Investigate the session creation endpoint, including:
+
+POST /api/session
+
+Implement layered rate limiting.
+
+Requirements:
+
+1. Apply IP-based rate limiting to session creation.
+2. Apply session-based rate limiting to authenticated session operations.
+3. Apply IP-based limits to sensitive operations.
+4. Apply endpoint-specific limits.
+5. Apply global limits to expensive AI and document operations.
+6. Prevent unlimited session creation.
+7. Prevent rate-limit bypass through session rotation.
+8. Implement Retry-After headers.
+9. Return HTTP 429 when limits are exceeded.
+10. Expire and clean old rate-limit records.
+11. Protect against memory exhaustion.
+12. Consider a shared rate-limit store for multi-instance deployment.
+
+Do not rely only on session identifiers.
+
+Be careful with reverse proxies:
+
+- Trust only explicitly configured proxy addresses.
+- Do not blindly trust arbitrary X-Forwarded-For headers.
+- Prevent clients from spoofing their apparent IP address.
+
+Add tests for:
+
+- Repeated session creation.
+- Session rotation.
+- Multiple sessions from the same IP.
+- Different clients.
+- Concurrent expensive requests.
+- Expired rate-limit records.
+- Retry-After behavior.
+- Proxy header spoofing.
+
+Preserve anonymous access to LinguaMaster.
+
+Do not introduce mandatory registration.
+
+5. SSRF PROTECTION: DNS REBINDING AND REDIRECT SECURITY
+
+Priority: High
+
+Inspect:
+
+server/security/ssrfGuard.ts
+
+server/ai/providers/
+
+server/tts/
+
+All other outbound HTTP request implementations.
+
+The previous review identified a possible DNS-rebinding issue.
+
+A hostname may resolve to a safe IP during validation and a private IP during the actual network request.
+
+Implement stronger outbound request protection.
+
+Requirements:
+
+1. Validate URL protocols.
+2. Validate hostnames.
+3. Resolve DNS records.
+4. Check all resolved IPv4 and IPv6 addresses.
+5. Reject loopback addresses.
+6. Reject private network addresses.
+7. Reject link-local addresses.
+8. Reject cloud metadata endpoints.
+9. Prevent unauthorized internal network access.
+10. Prevent DNS-rebinding bypass.
+11. Validate redirect destinations.
+12. Restrict redirects where appropriate.
+13. Enforce connection timeouts.
+14. Enforce response timeouts.
+15. Enforce response-size limits.
+16. Prevent unexpected protocols.
+17. Prevent credentials embedded in URLs.
+18. Preserve legitimate public API and AI providers.
+
+IMPORTANT:
+
+Do not validate one DNS result and then perform an unrelated hostname fetch that resolves DNS again without enforcing the validated destination.
+
+Use a suitable HTTP dispatcher, custom DNS lookup or equivalent connection-level enforcement.
+
+Preserve TLS certificate and hostname verification.
+
+Do not disable TLS verification.
+
+If the application supports LOCAL_AI_URL, preserve legitimate local AI configurations through an explicit, controlled configuration policy.
+
+Do not accidentally block existing public APIs.
+
+Add security tests for:
+
+- Localhost.
+- Private IPv4.
+- Private IPv6.
+- Link-local addresses.
+- Cloud metadata addresses.
+- Mixed public/private DNS results.
+- DNS rebinding simulations.
+- Redirect to private addresses.
+- Invalid URL protocols.
+- Invalid hostnames.
+- Legitimate public API destinations.
+
+Do not perform destructive tests against real external services.
+
+6. CONTENT SECURITY POLICY AND FRAME-ANCESTORS
+
+Priority: Medium
+
+Inspect the Helmet configuration in server.ts.
+
+The previous review identified broad Google wildcard origins in frame-ancestors.
+
+Review whether these origins are genuinely required:
+
+- https://aistudio.google.com
+- https://*.google.com
+- https://*.googleusercontent.com
+
+Requirements:
+
+1. Identify the actual embedding origin used by the application.
+2. Remove unnecessary wildcard origins.
+3. Keep only explicitly required trusted origins.
+4. Preserve Google AI Studio embedding.
+5. Preserve legitimate application functionality.
+6. Keep a restrictive Content Security Policy.
+7. Avoid unsafe-inline where possible.
+8. Avoid unsafe-eval where possible.
+9. Document any required CSP exceptions.
+10. Test the application inside Google AI Studio.
+
+Review:
+
+- script-src
+- style-src
+- img-src
+- connect-src
+- font-src
+- media-src
+- worker-src
+- frame-src
+- frame-ancestors
+
+Do not introduce CSP rules that break:
+
+- Public dictionary APIs.
+- Translation APIs.
+- Cultural information APIs.
+- TTS providers.
+- Audio playback.
+- Speech recognition.
+- PWA functionality.
+- Document processing.
+- AI Studio embedding.
+
+Create a documented list of required external origins.
+
+7. DEPENDENCY SECURITY: EXCELJS AND TRANSITIVE PACKAGES
+
+Priority: High
+
+Inspect:
+
+package.json
+
+bun.lock
+
+DEPENDENCY_AUDIT_REPORT.md
+
+The previous audit reported remaining transitive dependency advisories involving:
+
+- unzipper
+- glob
+- uuid
+
+ExcelJS 4.4.0 replaced the previous vulnerable XLSX dependency.
+
+Now:
+
+1. Inspect the actual resolved dependency tree.
+2. Run the available package-manager security audit.
+3. Identify every remaining advisory.
+4. Verify whether affected packages are reachable through application code.
+5. Check whether vulnerable functions are actually used.
+6. Update vulnerable transitive dependencies where safely possible.
+7. Use compatible patched versions or maintained alternatives.
+8. Avoid unnecessary dependency upgrades.
+9. Avoid breaking Excel import/export.
+10. Re-run dependency installation and tests.
+
+Do not claim a package is safe merely because the vulnerable function is not directly imported without checking its execution paths.
+
+Update DEPENDENCY_AUDIT_REPORT.md with:
+
+- Package.
+- Installed version.
+- Advisory.
+- Severity.
+- Affected function.
+- Reachability assessment.
+- Fix.
+- Test result.
+- Remaining risk.
+
+Do not report zero vulnerabilities unless the actual audit supports that result.
+
+8. GITHUB ACTIONS: AUTOMATED SECURITY AND BUILD VERIFICATION
+
+Priority: Medium
+
+Inspect the repository's .github directory.
+
+If a suitable workflow does not exist, create a GitHub Actions CI workflow.
+
+The workflow must run on:
+
+- Push to main.
+- Pull requests targeting main.
+- Manual workflow dispatch.
+
+Run:
+
+1. Dependency installation using the project's established package manager.
+2. Lockfile consistency verification.
+3. TypeScript checking.
+4. Linting.
+5. Unit tests.
+6. Integration tests.
+7. Security regression tests.
+8. Dependency vulnerability audit.
+9. Production build.
+
+Use appropriate permissions:
+
+- Minimum required GitHub token permissions.
+- No unnecessary write access.
+- No secret exposure in logs.
+
+Do not store API credentials in workflow files.
+
+Use GitHub repository secrets only when genuinely required.
+
+If external APIs require credentials, mock them in CI or use explicitly configured test credentials.
+
+Do not fake test results.
+
+Do not skip tests silently.
+
+Do not use "continue-on-error" to hide security failures.
+
+Make the workflow compatible with the actual scripts and package manager in package.json.
+
+Create a CI documentation section in SECURITY.md.
+
+9. GITHUB HISTORY AND SECRET SCANNING
+
+The previous report stated that the local workspace had no Git history available for scanning.
+
+The repository now has a visible GitHub commit history.
+
+Perform an appropriate secret scan of the available repository history.
+
+Use Gitleaks, TruffleHog or an equivalent maintained scanner.
+
+Check:
+
+- Current files.
+- Previous commits.
+- Removed files.
+- Configuration files.
+- Environment examples.
+- Frontend source.
+- Backend source.
+- Workflow files.
+
+Never print complete discovered credentials in reports or logs.
+
+If a potential secret is found:
+
+1. Identify its location without revealing its full value.
+2. Determine whether it is genuine or a placeholder.
+3. Recommend immediate rotation if genuine.
+4. Explain whether history rewriting may be necessary.
+5. Do not silently delete history.
+6. Do not modify unrelated repository history.
+
+Create a secret-scan report.
+
+Clearly distinguish:
+
+- Confirmed exposed secret.
+- Potential secret.
+- False positive.
+- Placeholder.
+
+10. SESSION AND DOCUMENT AUTHORIZATION RECHECK
+
+Inspect the existing session authentication implementation.
+
+Verify:
+
+- Secure random session generation.
+- Signed session cookies.
+- HttpOnly.
+- Secure in HTTPS production.
+- SameSite configuration.
+- Cookie expiration.
+- Session rotation.
+- CSRF token validation.
+- Document ownership.
+- Document deletion authorization.
+- Expiration cleanup.
+
+Verify that every document operation checks the current owner.
+
+Test that:
+
+- Session A cannot access Session B's document.
+- Session A cannot delete Session B's document.
+- Session A cannot ask questions about Session B's document.
+- Expired sessions cannot continue accessing protected documents.
+- Invalid CSRF tokens are rejected.
+- Missing session cookies are handled safely.
+
+Do not break the anonymous learning experience.
+
+11. PUBLIC API PRESERVATION
+
+This is extremely important.
+
+LinguaMaster intentionally uses public APIs and external services.
+
+Do not remove or disable existing integrations.
+
+Preserve:
+
+- Dictionary services.
+- Translation services.
+- Cultural information services.
+- TTS services.
+- Existing public API integrations.
+- Existing AI integrations.
+- All supported language features.
+
+Review every API integration.
+
+Verify:
+
+- Trusted domains.
+- Request validation.
+- Response validation.
+- Request timeout.
+- Response size limit.
+- Rate limiting.
+- Retry behavior.
+- Safe error handling.
+- Fallback behavior.
+- No private key exposure.
+
+Do not replace a working API with an unrelated provider.
+
+Do not introduce mandatory API keys or paid services where none are currently required.
+
+Update API_INTEGRATION_REPORT.md.
+
+12. FULL FEATURE PRESERVATION
+
+The following application features must continue working:
+
+Language learning
+
+- All 15 supported languages.
+- A1, A2, B1 and B2.
+- German vocabulary.
+- Grammar.
+- Der, die and das.
+- Urdu explanations.
+- English explanations.
+- Vocabulary categories.
+- Sentence examples.
+- Pronunciation.
+- Audio.
+- Text-to-speech.
+- Speech recognition.
+- Practice modes.
+- Quiz modes.
+- SM-2 revision.
+- Bookmarks.
+- Learning progress.
+- Mistake tracking.
+
+Document Lab
+
+- PDF.
+- DOCX.
+- XLSX.
+- PPTX.
+- Document extraction.
+- Document analysis.
+- Document question-answering.
+
+Application
+
+- React.
+- Vite.
+- TypeScript.
+- Express.
+- Node.js.
+- IndexedDB.
+- Offline learning.
+- PWA.
+- Service worker.
+- Android compatibility.
+- Existing UI and navigation.
+- Backup and restore.
+- Existing public APIs.
+
+Do not remove any feature to make a security test pass.
+
+13. ADDITIONAL SECURITY REVIEW
+
+Review the entire application for other issues not covered above.
+
+Investigate:
+
+- Authentication and authorization bypass.
+- Broken object-level authorization.
+- XSS.
+- CSRF.
+- SSRF.
+- Prototype pollution.
+- ReDoS.
+- Path traversal.
+- ZIP bombs.
+- Denial of service.
+- Unsafe file processing.
+- Insecure deserialization.
+- Sensitive information disclosure.
+- Insecure error handling.
+- Dependency vulnerabilities.
+- Cache poisoning.
+- Open redirects.
+- Insecure cookies.
+- Weak session handling.
+- Excessive permissions.
+- Untrusted API responses.
+
+Only report vulnerabilities supported by evidence.
+
+Distinguish confirmed vulnerabilities from theoretical risks and deployment-dependent concerns.
+
+14. TESTING REQUIREMENTS
+
+Add automated tests for every implemented correction.
+
+At minimum, test:
+
+Extraction
+
+- Timeout cancellation.
+- Actual processing termination.
+- Concurrency accounting.
+- Cleanup after failure.
+- Repeated extraction timeouts.
+
+Rate limiting
+
+- Session creation abuse.
+- Session rotation.
+- IP-based limits.
+- Session-based limits.
+- Proxy spoofing.
+- Global expensive-operation limits.
+
+SSRF
+
+- Private IPv4.
+- Private IPv6.
+- Localhost.
+- DNS rebinding.
+- Mixed DNS results.
+- Redirect attacks.
+- Valid public API destinations.
+
+CSP
+
+- Trusted AI Studio embedding.
+- Rejection of untrusted framing.
+- Existing API connectivity.
+- Audio and PWA compatibility.
+
+Dependencies
+
+- Lockfile consistency.
+- Security audit.
+- ExcelJS functionality.
+- XLSX import regression.
+
+GitHub CI
+
+- Workflow configuration validation.
+- Build execution.
+- Test execution.
+- Secret-safe logs.
+
+Authorization
+
+- Cross-session document access.
+- Cross-session deletion.
+- CSRF rejection.
+- Expired sessions.
+
+15. BUILD AND PRODUCTION VERIFICATION
+
+Run the actual project commands.
+
+Verify:
+
+- Dependency installation.
+- TypeScript checks.
+- Linting.
+- All automated tests.
+- Security regression tests.
+- Production build.
+
+Run the GitHub Actions workflow where possible.
+
+Do not claim success for tests that were not executed.
+
+If a test cannot run, explain why.
+
+If a live external service cannot be reached, report it as unverified rather than claiming success.
+
+16. REQUIRED REPORTS
+
+Create or update:
+
+1. SECURITY_V7_REPORT.md
+2. SECURITY_AUDIT_REPORT.md
+3. DEPENDENCY_AUDIT_REPORT.md
+4. API_INTEGRATION_REPORT.md
+5. TEST_RESULTS.md
+6. DEPLOYMENT_SECURITY_CHECKLIST.md
+7. SECRET_SCAN_REPORT.md
+8. SECURITY.md
+
+For each issue include:
+
+- Finding.
+- Severity.
+- Affected file.
+- Affected function.
+- Evidence.
+- Fix implemented.
+- Test performed.
+- Test result.
+- Remaining risk.
+
+17. IMPLEMENTATION RULES
+
+Mandatory:
+
+- Do not rebuild the application.
+- Do not delete existing features.
+- Do not remove public APIs.
+- Do not break offline functionality.
+- Do not destroy IndexedDB data.
+- Do not change the application identity.
+- Do not break Android compatibility.
+- Do not expose API keys.
+- Do not introduce unnecessary paid APIs.
+- Do not disable security controls.
+- Do not suppress test failures.
+- Do not fake successful test results.
+- Do not make unnecessary UI redesigns.
+- Do not claim the application is 100% unhackable.
+
+If a security change risks breaking an existing feature, implement a compatible solution and document the trade-off.
+
+18. EXECUTION ORDER
+
+Follow this sequence:
+
+Phase 1: Inspect the latest GitHub repository.
+
+Phase 2: Verify all remaining findings.
+
+Phase 3: Fix extraction cancellation and concurrency handling.
+
+Phase 4: Fix anonymous session creation and layered rate limiting.
+
+Phase 5: Strengthen SSRF and DNS-rebinding protection.
+
+Phase 6: Restrict CSP and frame-ancestors safely.
+
+Phase 7: Resolve dependency advisories.
+
+Phase 8: Add GitHub Actions CI.
+
+Phase 9: Scan GitHub history for secrets.
+
+Phase 10: Recheck session ownership and all public APIs.
+
+Phase 11: Add security regression tests.
+
+Phase 12: Run all quality checks and production builds.
+
+Phase 13: Update all security reports.
+
+Do not stop after creating an implementation plan. Implement actual code changes.
+
+If repository editing is unavailable, provide exact file-by-file patches and explain what remains to be applied.
+
+19. FINAL ACCEPTANCE CRITERIA
+
+The update is complete only when:
+
+- Document extraction cancellation is reliable.
+- Concurrency limits cannot be bypassed through abandoned operations.
+- Session creation has appropriate abuse protection.
+- Rate limiting uses multiple independent layers.
+- SSRF protections enforce the validated network destination.
+- DNS rebinding and unsafe redirects are addressed.
+- CSP allows only necessary embedding origins.
+- Existing public APIs still work.
+- Dependency advisories are documented and addressed where feasible.
+- GitHub Actions runs automatically.
+- Git history has been scanned for secrets or the limitation is documented.
+- Document ownership tests pass.
+- Security regression tests pass.
+- Existing feature regression tests pass.
+- TypeScript checks pass.
+- Linting passes.
+- Production build succeeds.
+
+FINAL INSTRUCTION: INSPECT THE CURRENT REPOSITORY, FIX THE VERIFIED REMAINING SECURITY WEAKNESSES, TEST THE ACTUAL IMPLEMENTATION, AND PROVIDE AN HONEST SECURITY V7 REPORT. DO NOT JUST GENERATE A PLAN OR DOCUMENTATION.

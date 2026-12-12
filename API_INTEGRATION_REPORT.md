@@ -1,13 +1,13 @@
 # LinguaMaster Public API & External Service Integration Report
 
-**Version:** 4.0.1
+**Version:** 4.0.1 (Security V7)
 **API Key Requirement:** **None** (100% credential-free by default; optional local/public AI endpoints disabled unless explicitly configured by server admin)
 
 ---
 
 ## 1. Inventory of Existing Integrations (All Preserved & Hardened)
 
-| # | API Name | Provider | Purpose | Domain & Endpoint | Where Used | Auth |
+| # | API Name | Provider | Purpose | Origin & Endpoint | Where Used | Auth |
 |---|---|---|---|---|---|---|
 | 1 | **Free Dictionary API** | dictionaryapi.dev | English phonetic IPA, definitions, synonyms/antonyms, studio audio MP3/OGG URLs | `https://api.dictionaryapi.dev/api/v2/entries/en/{word}` | Backend (`OnlineVocabService.ts`) | None (Free) |
 | 2 | **MyMemory Translated API** | Translated.net | Bidirectional word & sentence translation including Urdu (`ur`), confidence scores, alternate matches | `https://api.mymemory.translated.net/get?q=...&langpair=...` | Backend (`OnlineVocabService.ts`) | None (Free) |
@@ -19,38 +19,29 @@
 
 ---
 
-## 2. Data Transmitted & Received
+## 2. Browser CSP Origins & `'unsafe-inline'` Exception Documentation
 
-- **Free Dictionary / Wiktionary / MyMemory (`/api/vocab/lookup`, `/api/vocab/translate-sentence`)**:
-  - *Sent:* Only the explicitly typed dictionary lookup word (`<= 120` chars) or sentence (`<= 400` chars) and language pair code. Never transmits uploaded documents, learner names, SM-2 progress, session tokens, or private data.
-  - *Received:* Definitions, phonetic text, studio audio HTTPS URLs, translations, and examples — all HTML-stripped (`stripHtmlTags`), validated via Zod schemas (`server/vocab/OnlineVocabService.ts`), and rendered safely via React text bindings.
-- **REST Countries (`/api/vocab/countries`)**:
-  - *Sent:* 3-letter language code (e.g., `deu`, `ara`, `fra`) from static `LANGUAGE_INFO` allowlist.
-  - *Received:* Country metadata & SVG/PNG flag URLs validated via `sanitizeSafeExternalMediaUrl` (strict `https:`, blocks private/loopback IPs and embedded credentials).
-- **Web TTS (`/api/tts`)**:
-  - *Sent:* Short vocabulary word/letter/phrase (`<= 300` chars) and allowlisted language code.
-  - *Received:* MP3 audio stream (`audio/mpeg`), capped at `512 KB`, cached in memory (max 300 entries, 1h TTL).
-- **Document Lab Optional External AI**:
-  - Default mode is **100% local Rule-Based NLP** (zero external transmission).
-  - External AI runs ONLY when `PUBLIC_AI_URL` is configured AND user confirms `externalTransferConfirmed: true` in the confirmation modal.
+All API lookups run exclusively through LinguaMaster's backend (`/api/*`), so the browser never calls third-party APIs directly (`connect-src 'self'` in production):
 
----
-
-## 3. Applied Security & Reliability Protections
-
-1. **SSRF & Redirect Protection (`server/security/ssrfGuard.ts`)**: All outbound calls enforce `redirect: 'error'`, DNS IP resolution validation blocking RFC1918/link-local/metadata (`169.254.169.254`), URL credential rejection, and trusted host suffix allowlists (`api.dictionaryapi.dev`, `api.mymemory.translated.net`, `en.wiktionary.org`, `restcountries.com`, `translate.googleapis.com`, `translate.google.com`).
-2. **Timeouts & Controlled Retry Backoff**: `4.0s–4.5s` timeouts (`AbortSignal.timeout`) on public APIs (`5s` TTS, `10s–12s` optional AI) with bounded 1-retry (150ms backoff) on transient `429`/`5xx`/timeout errors in `fetchTrustedJson`.
-3. **Response Schema & Size Validation**: Every JSON upstream response is bounded to `1 MB` (`readResponseBufferWithLimit`) and parsed against strict Zod schemas (`myMemoryResponseSchema`, `wiktionaryResponseSchema`, `freeDictResponseSchema`, `restCountriesResponseSchema`).
-4. **Rate Limiting & Caching**: Route rate limits (`40/min` lookup/translate, `60/min` countries, `80/min` TTS, `429` + `Retry-After`) plus 15-minute bounded in-memory caches (`MAX_CACHE_ENTRIES = 350`).
-5. **Graceful Offline & Fault Fallbacks**: If any public API returns malformed JSON, non-200, or times out, `OnlineVocabService` falls back seamlessly to the local 2,300-word pack per language and `DEFAULT_COUNTRY_DATA` without crashing the UI.
-6. **CSP Alignment**: Express `helmet` CSP explicitly permits `connect-src` and `media-src` to integrated public APIs and `https:` audio sources without weakening script protections.
+| CSP Directive | Allowed Values (Production) | Justification |
+|---|---|---|
+| `default-src` | `'self'` | Restricts all unspecified resource types to own origin. |
+| `script-src` | `'self'` | Zero inline scripts and zero `unsafe-eval` in production (`NODE_ENV=production`). |
+| `style-src` | `'self' 'unsafe-inline' https://fonts.googleapis.com` | **Documented Exception:** `'unsafe-inline'` is retained solely in `style-src` for React dynamic inline layout/progress-bar attributes and Tailwind runtime styles; zero `script-src` relaxation. |
+| `font-src` | `'self' https://fonts.gstatic.com data:` | Google Fonts static font assets + local assets. |
+| `img-src` | `'self' data: blob: https://flagcdn.com https://upload.wikimedia.org` | Explicitly scoped to sovereign flags returned by REST Countries (`flagUrl`) and local SVG/data previews (replaces V6 `https:` wildcard). |
+| `media-src` | `'self' blob: data: https://api.dictionaryapi.dev https://upload.wikimedia.org https://ssl.gstatic.com` | Explicitly scoped to `/api/tts` (`'self'`) and Free Dictionary / Wikimedia phonetic recordings (replaces V6 `https:` wildcard). |
+| `worker-src` | `'self' blob:` | PWA Service Worker (`public/sw.js`) and local bundle workers. |
+| `connect-src` | `'self'` (`'self' ws: wss:` in dev) | Frontend fetches only same-origin `/api/*` and offline `/vocab/*.json`. |
+| `frame-src` / `object-src` | `'none'` | Disables embedded iframes and plugins inside the app. |
+| `frame-ancestors` | `'self' https://aistudio.google.com` (+ validated `ALLOWED_FRAME_ANCESTORS`) | Embeds cleanly inside Google AI Studio while removing V6 `*.google.com` and `*.googleusercontent.com` wildcards. |
 
 ---
 
-## 4. Verification & Limitations
+## 3. V7 Connection-Level SSRF & Redirect Protections (`server/security/ssrfGuard.ts`)
 
-- **Verified Automated Checks (`tests/backendAndDocuments.test.ts`):**
-  - `/api/public-apis/catalog`, `/api/vocab/status`, `/api/vocab/countries?lang=ar`, `/api/public-apis/ping`, `/api/tts`, `/api/vocab/translate-sentence`, `/api/vocab/lookup` input validation (`400`, `415`).
-  - `sanitizeSafeExternalMediaUrl` blocking `javascript:`, `http://127.0.0.1`, and `https://169.254.169.254`.
-  - Fault-injection mock test proving malformed JSON responses from external APIs fall back cleanly to `offline-local-fallback` and `DEFAULT_COUNTRY_DATA`.
-- **Limitation:** External public API availability depends on internet access and third-party uptime; offline fallbacks keep all core learning features operational when disconnected.
+1. **Single-Lookup DNS & Socket IP Pinning**: Replaces generic `fetch()` with `node:http` / `node:https` carrying a custom `lookup` override pinned strictly to the validated IP returned by the single DNS query (`assertAndPinOutboundUrl`), preserving TLS `servername` (SNI + certificate verification) while defeating DNS-rebinding TOCTOU races. (In sandboxed containers with `NODE_USE_ENV_PROXY=1`, DNS validation still runs first against all returned IPs while loopback targets connect directly via `127.0.0.1`.)
+2. **Mixed DNS & IPv6-Mapped IPv4 Blocking**: Rejects a response if **any** returned IPv4/IPv6 record falls in private/loopback/CGNAT/link-local/metadata ranges, including canonicalized hex IPv4-mapped IPv6 forms like `::ffff:7f00:1` (`127.0.0.1`) and `::ffff:a9fe:a9fe` (`169.254.169.254`).
+3. **Redirect Blocking & Hop Re-Validation**: Defaults to `maxRedirects = 0` (rejects HTTP 3xx immediately). Even when `maxRedirects > 0` is explicitly configured in tests, each `Location` hop undergoes full protocol, allowlist, and DNS/IP validation before dispatch.
+4. **Mid-Stream Response Byte Caps & Timeouts**: Enforces connection/response timeouts plus streaming byte checks (`512 KB` audio, `1 MB` JSON) calling `req.destroy()` immediately on overshoot.
+5. **Graceful Offline Fallbacks**: `OnlineVocabService` validates all upstream payloads via Zod v4 (`myMemoryResponseSchema`, `wiktionaryResponseSchema`, `freeDictResponseSchema`, `restCountriesResponseSchema`) and degrades smoothly to the local 2,300-word pack and `DEFAULT_COUNTRY_DATA` on any error or timeout.

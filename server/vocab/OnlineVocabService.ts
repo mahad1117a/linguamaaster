@@ -294,16 +294,19 @@ export function sanitizeSafeExternalMediaUrl(rawUrl: string | undefined): string
   }
 }
 
+export type SafeFetchLike = typeof safeFetch;
+
 async function fetchTrustedJson(
   url: string,
   allowedHost: string,
   timeoutMs: number,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  fetcher: SafeFetchLike = safeFetch
 ): Promise<unknown | null> {
   const maxAttempts = 2;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      const resp = await safeFetch(
+      const resp = await fetcher(
         url,
         { headers },
         {
@@ -354,13 +357,14 @@ async function readLocalPack(langId: SupportedVocabLanguageId): Promise<OnlineVo
 async function fetchMyMemoryRaw(
   text: string,
   fromCode: string,
-  toCode: string
+  toCode: string,
+  fetcher: SafeFetchLike = safeFetch
 ): Promise<{ translated: string | null; matchScore: number; matches: SentenceTranslationMatch[] }> {
   if (fromCode === toCode) {
     return { translated: text, matchScore: 100, matches: [] };
   }
   const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(fromCode)}|${encodeURIComponent(toCode)}`;
-  const rawJson = await fetchTrustedJson(url, 'api.mymemory.translated.net', 4500);
+  const rawJson = await fetchTrustedJson(url, 'api.mymemory.translated.net', 4500, undefined, fetcher);
   const parsed = myMemoryResponseSchema.safeParse(rawJson);
   if (!parsed.success) return { translated: null, matchScore: 0, matches: [] };
 
@@ -401,14 +405,21 @@ interface WiktionaryExtract {
 
 async function fetchWiktionaryDefinition(
   word: string,
-  wiktionaryLangName: string
+  wiktionaryLangName: string,
+  fetcher: SafeFetchLike = safeFetch
 ): Promise<WiktionaryExtract | null> {
   const cleanWord = word.trim().split(/\s+/)[0] || word.trim();
   if (!cleanWord) return null;
   const url = `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(cleanWord)}`;
-  const rawJson = await fetchTrustedJson(url, 'en.wiktionary.org', 4500, {
-    'User-Agent': 'LinguaMasterAcademy/4.0.1 (educational-open-public-apis)',
-  });
+  const rawJson = await fetchTrustedJson(
+    url,
+    'en.wiktionary.org',
+    4500,
+    {
+      'User-Agent': 'LinguaMasterAcademy/4.0.1 (educational-open-public-apis)',
+    },
+    fetcher
+  );
   const parsed = wiktionaryResponseSchema.safeParse(rawJson);
   if (!parsed.success) return null;
 
@@ -450,11 +461,14 @@ interface FreeDictInfo {
   partOfSpeech: string;
 }
 
-async function fetchFreeDictEnglish(englishWord: string): Promise<FreeDictInfo | null> {
+async function fetchFreeDictEnglish(
+  englishWord: string,
+  fetcher: SafeFetchLike = safeFetch
+): Promise<FreeDictInfo | null> {
   const cleanWord = englishWord.trim().split(/\s+/)[0]?.replace(/[^a-zA-Z-]/g, '');
   if (!cleanWord) return null;
   const url = `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(cleanWord.toLowerCase())}`;
-  const rawJson = await fetchTrustedJson(url, 'api.dictionaryapi.dev', 4000);
+  const rawJson = await fetchTrustedJson(url, 'api.dictionaryapi.dev', 4000, undefined, fetcher);
   const parsed = freeDictResponseSchema.safeParse(rawJson);
   if (!parsed.success || parsed.data.length === 0) return null;
 
@@ -550,6 +564,12 @@ const DEFAULT_COUNTRY_DATA: Record<SupportedVocabLanguageId, CountryCulturalInfo
 };
 
 export class OnlineVocabService {
+  private readonly fetcher: SafeFetchLike;
+
+  constructor(fetcher: SafeFetchLike = safeFetch) {
+    this.fetcher = fetcher;
+  }
+
   async lookup(
     rawQuery: string,
     languageId: SupportedVocabLanguageId,
@@ -592,9 +612,9 @@ export class OnlineVocabService {
 
       if (treatAsTargetToEnglish) {
         const [enRes, urRes, wiktRes] = await Promise.all([
-          fetchMyMemoryRaw(query, langMeta.myMemoryCode, 'en').catch(() => null),
-          fetchMyMemoryRaw(query, langMeta.myMemoryCode, 'ur').catch(() => null),
-          fetchWiktionaryDefinition(query, langMeta.wiktionaryName).catch(() => null),
+          fetchMyMemoryRaw(query, langMeta.myMemoryCode, 'en', this.fetcher).catch(() => null),
+          fetchMyMemoryRaw(query, langMeta.myMemoryCode, 'ur', this.fetcher).catch(() => null),
+          fetchWiktionaryDefinition(query, langMeta.wiktionaryName, this.fetcher).catch(() => null),
         ]);
         if (enRes?.translated) {
           providersConsulted.push('MyMemory Translation (Public APIs)');
@@ -612,7 +632,7 @@ export class OnlineVocabService {
           }
         }
         const dictInfo = meaningEn
-          ? await fetchFreeDictEnglish(meaningEn).catch(() => null)
+          ? await fetchFreeDictEnglish(meaningEn, this.fetcher).catch(() => null)
           : null;
         if (dictInfo) {
           providersConsulted.push('Free Dictionary API (Public APIs)');
@@ -647,9 +667,9 @@ export class OnlineVocabService {
         }
       } else {
         const [targetRes, urRes, dictInfo] = await Promise.all([
-          fetchMyMemoryRaw(query, 'en', langMeta.myMemoryCode).catch(() => null),
-          fetchMyMemoryRaw(query, 'en', 'ur').catch(() => null),
-          fetchFreeDictEnglish(query).catch(() => null),
+          fetchMyMemoryRaw(query, 'en', langMeta.myMemoryCode, this.fetcher).catch(() => null),
+          fetchMyMemoryRaw(query, 'en', 'ur', this.fetcher).catch(() => null),
+          fetchFreeDictEnglish(query, this.fetcher).catch(() => null),
         ]);
         if (targetRes?.translated) {
           providersConsulted.push('MyMemory Translation (Public APIs)');
@@ -666,9 +686,11 @@ export class OnlineVocabService {
 
         let wiktRes: WiktionaryExtract | null = null;
         if (onlineUsed && targetWord) {
-          wiktRes = await fetchWiktionaryDefinition(targetWord, langMeta.wiktionaryName).catch(
-            () => null
-          );
+          wiktRes = await fetchWiktionaryDefinition(
+            targetWord,
+            langMeta.wiktionaryName,
+            this.fetcher
+          ).catch(() => null);
           if (wiktRes) providersConsulted.push('Wiktionary REST (Public APIs)');
         }
 
@@ -744,7 +766,7 @@ export class OnlineVocabService {
       return cached.result;
     }
 
-    const raw = await fetchMyMemoryRaw(text, normalizedFrom, normalizedTo).catch(() => ({
+    const raw = await fetchMyMemoryRaw(text, normalizedFrom, normalizedTo, this.fetcher).catch(() => ({
       translated: null,
       matchScore: 0,
       matches: [],
@@ -779,7 +801,7 @@ export class OnlineVocabService {
 
     try {
       const url = `https://restcountries.com/v3.1/lang/${meta.restCountriesCode}?fields=name,cca2,flag,capital,region,subregion,population,currencies,languages,flags`;
-      const rawJson = await fetchTrustedJson(url, 'restcountries.com', 4500);
+      const rawJson = await fetchTrustedJson(url, 'restcountries.com', 4500, undefined, this.fetcher);
       const parsed = restCountriesResponseSchema.safeParse(rawJson);
 
       if (parsed.success && parsed.data.length > 0) {
@@ -908,7 +930,7 @@ export class OnlineVocabService {
         pingUrl = 'https://restcountries.com/v3.1/name/germany?fields=name';
       }
 
-      const resp = await safeFetch(
+      const resp = await this.fetcher(
         pingUrl,
         {
           headers: { 'User-Agent': 'LinguaMasterAcademy/4.0.1 (ping-check)' },

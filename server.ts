@@ -13,7 +13,9 @@ import { parseValidatedFallbackDocument } from './server/security/fallbackSchema
 import {
   BoundedMemoryRateLimitStore,
   ConcurrencyLimiter,
+  parseTrustedProxySetting,
   type RateLimitDecision,
+  type RateLimitLayerSpec,
 } from './server/security/rateLimiter.ts';
 import {
   type AuthenticatedRequest,
@@ -99,6 +101,27 @@ function getAllowedOrigins(reqHost: string | undefined): Set<string> {
   return allowed;
 }
 
+function parseAllowedFrameAncestors(extra?: string[]): string[] {
+  const base = ["'self'", 'https://aistudio.google.com'];
+  const candidates = [
+    ...(extra ?? []),
+    ...(process.env.ALLOWED_FRAME_ANCESTORS?.split(',') ?? []),
+  ];
+  for (const raw of candidates) {
+    const val = raw.trim();
+    if (!val || val.includes('*') || val.includes(';')) continue;
+    try {
+      const u = new URL(val);
+      if (u.protocol === 'https:' && !u.username && !u.password) {
+        base.push(u.origin);
+      }
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  return Array.from(new Set(base));
+}
+
 function applyRateLimitHeaders(res: Response, decision: RateLimitDecision): void {
   res.setHeader('RateLimit-Limit', String(decision.limit));
   res.setHeader('RateLimit-Remaining', String(decision.remaining));
@@ -115,16 +138,28 @@ interface RequestWithId extends Request {
 export interface CreateAppOptions {
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
+  sessionCreateLimitMax?: number;
+  globalExpensiveLimitMax?: number;
   sessionSecret?: string;
   sessionTtlMs?: number;
   documentTtlMs?: number;
   maxConcurrentExtractions?: number;
+  trustProxy?: boolean | number | string | string[];
+  allowedFrameAncestors?: string[];
+  nodeEnv?: string;
+  extractionTimeoutMs?: number;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
-  const isProd = process.env.NODE_ENV === 'production';
-  app.set('trust proxy', 1);
+  const isProd = (options.nodeEnv ?? process.env.NODE_ENV) === 'production';
+
+  // Safe default: DO NOT blindly trust X-Forwarded-For unless explicitly configured via TRUSTED_PROXIES
+  const trustProxy =
+    options.trustProxy !== undefined
+      ? options.trustProxy
+      : parseTrustedProxySetting(process.env.TRUSTED_PROXIES);
+  app.set('trust proxy', trustProxy);
   app.disable('x-powered-by');
 
   const aiService = new AIService();
@@ -141,6 +176,10 @@ export function createApp(options: CreateAppOptions = {}) {
   );
   const baseLimitMax = options.rateLimitMax ?? 40;
   const rateLimitWindowMs = options.rateLimitWindowMs ?? 60_000;
+  const sessionCreateLimitMax = options.sessionCreateLimitMax ?? 15;
+  const globalExpensiveLimitMax =
+    options.globalExpensiveLimitMax ?? Math.max(baseLimitMax * 4, 120);
+  const extractionTimeoutMs = options.extractionTimeoutMs;
 
   // Transient in-memory document store bound to session owner
   const documentStore = new Map<
@@ -172,7 +211,9 @@ export function createApp(options: CreateAppOptions = {}) {
     next();
   });
 
-  // Security headers via Helmet (CSP + HSTS in prod + iframe embed compatibility for AI Studio)
+  const frameAncestors = parseAllowedFrameAncestors(options.allowedFrameAncestors);
+
+  // Tightened Security headers via Helmet (no wildcard google.com/googleusercontent.com frame-ancestors)
   app.use(
     helmet({
       frameguard: false,
@@ -185,36 +226,31 @@ export function createApp(options: CreateAppOptions = {}) {
         directives: {
           defaultSrc: ["'self'"],
           scriptSrc: isProd ? ["'self'"] : ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+          // React inline styles (e.g. progress bars/dynamic layout) require 'unsafe-inline' style-src; scripts stay strictly 'self' in prod
           styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
-          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-          mediaSrc: ["'self'", 'blob:', 'data:', 'https:'],
-          connectSrc: isProd
-            ? [
-                "'self'",
-                'https://api.dictionaryapi.dev',
-                'https://api.mymemory.translated.net',
-                'https://en.wiktionary.org',
-                'https://restcountries.com',
-              ]
-            : [
-                "'self'",
-                'ws:',
-                'wss:',
-                'https://api.dictionaryapi.dev',
-                'https://api.mymemory.translated.net',
-                'https://en.wiktionary.org',
-                'https://restcountries.com',
-              ],
+          imgSrc: [
+            "'self'",
+            'data:',
+            'blob:',
+            'https://flagcdn.com',
+            'https://upload.wikimedia.org',
+          ],
+          mediaSrc: [
+            "'self'",
+            'blob:',
+            'data:',
+            'https://api.dictionaryapi.dev',
+            'https://upload.wikimedia.org',
+            'https://ssl.gstatic.com',
+          ],
+          workerSrc: ["'self'", 'blob:'],
+          connectSrc: isProd ? ["'self'"] : ["'self'", 'ws:', 'wss:'],
           objectSrc: ["'none'"],
+          frameSrc: ["'none'"],
           baseUri: ["'self'"],
           formAction: ["'self'"],
-          frameAncestors: [
-            "'self'",
-            'https://aistudio.google.com',
-            'https://*.google.com',
-            'https://*.googleusercontent.com',
-          ],
+          frameAncestors,
         },
       },
     })
@@ -280,6 +316,17 @@ export function createApp(options: CreateAppOptions = {}) {
       next();
       return;
     }
+    if (req.path === '/session') {
+      // Allow empty body or application/json for POST /api/session minting
+      if (contentType && !contentType.includes('application/json')) {
+        res.status(415).json({
+          error: 'Unsupported Content-Type. Expected application/json.',
+        });
+        return;
+      }
+      next();
+      return;
+    }
     if (!contentType.includes('application/json')) {
       res.status(415).json({
         error: 'Unsupported Content-Type. Expected application/json.',
@@ -301,21 +348,20 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.use(express.json({ limit: '512kb' }));
 
-  function getClientBucketKey(req: Request, prefix: string): string {
-    const session = sessionManager.readSessionFromRequest(req);
-    const ip = req.ip || req.socket.remoteAddress || 'local';
-    return session ? `${prefix}:sid:${session.sessionId}` : `${prefix}:ip:${ip}`;
+  function getClientIp(req: Request): string {
+    return req.ip || req.socket.remoteAddress || 'local';
   }
 
-  function enforceRouteRateLimit(
+  function enforceIpOnlyRateLimit(
     req: Request,
     res: Response,
     routeKey: string,
     maxRequests: number,
     message: string
   ): boolean {
+    const ip = getClientIp(req);
     const decision = rateLimitStore.consume(
-      getClientBucketKey(req, routeKey),
+      `${routeKey}:ip:${ip}`,
       maxRequests,
       rateLimitWindowMs
     );
@@ -330,14 +376,116 @@ export function createApp(options: CreateAppOptions = {}) {
     return true;
   }
 
+  function enforceLayeredRouteRateLimit(
+    req: Request,
+    res: Response,
+    routeKey: string,
+    maxRequests: number,
+    message: string,
+    extraOptions: { includeGlobalExpensive?: boolean; ipMultiplier?: number } = {}
+  ): boolean {
+    const ip = getClientIp(req);
+    const session =
+      (req as AuthenticatedRequest).sessionContext ??
+      sessionManager.readSessionFromRequest(req);
+
+    // Layer 1: Independent IP-based bucket (prevents session rotation bypass)
+    const ipLimit = Math.max(maxRequests, maxRequests * (extraOptions.ipMultiplier ?? 1));
+    const layers: RateLimitLayerSpec[] = [
+      {
+        layer: 'ip',
+        key: `${routeKey}:ip:${ip}`,
+        limit: ipLimit,
+        windowMs: rateLimitWindowMs,
+      },
+    ];
+
+    // Layer 2: Session-based bucket (when session exists)
+    if (session) {
+      layers.push({
+        layer: 'session',
+        key: `${routeKey}:sid:${session.sessionId}`,
+        limit: maxRequests,
+        windowMs: rateLimitWindowMs,
+      });
+    }
+
+    // Layer 3: Global expensive-operation ceiling across all clients
+    if (extraOptions.includeGlobalExpensive) {
+      layers.push({
+        layer: 'global-expensive',
+        key: 'global:expensive',
+        limit: globalExpensiveLimitMax,
+        windowMs: rateLimitWindowMs,
+      });
+    }
+
+    const result = rateLimitStore.consumeLayered(layers);
+    applyRateLimitHeaders(res, result.decision);
+    if (!result.allowed) {
+      res.status(429).json({
+        error: message,
+        retryAfterSeconds: result.decision.retryAfterSeconds,
+      });
+      return false;
+    }
+    return true;
+  }
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, apiKeyRequired: false });
   });
 
-  // Issues or validates signed anonymous session cookie + CSRF token
+  // Issues or validates signed anonymous session cookie + CSRF token with IP creation cap
   app.get('/api/session', (req, res) => {
     const existing = sessionManager.readSessionFromRequest(req);
+    if (!existing) {
+      if (
+        !enforceIpOnlyRateLimit(
+          req,
+          res,
+          'session-create',
+          sessionCreateLimitMax,
+          'Too many new session creations from this address. Please retry shortly.'
+        )
+      ) {
+        return;
+      }
+    } else {
+      if (
+        !enforceIpOnlyRateLimit(
+          req,
+          res,
+          'session-refresh',
+          Math.max(sessionCreateLimitMax * 4, 60),
+          'Too many session validation requests. Please retry shortly.'
+        )
+      ) {
+        return;
+      }
+    }
     const active = sessionManager.issueSessionCookies(req, res, existing ?? undefined);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      sessionActive: true,
+      csrfToken: active.csrfToken,
+      expiresAt: active.expiresAt,
+    });
+  });
+
+  app.post('/api/session', (req, res) => {
+    if (
+      !enforceIpOnlyRateLimit(
+        req,
+        res,
+        'session-create',
+        sessionCreateLimitMax,
+        'Too many session creation or rotation requests from this address. Please retry shortly.'
+      )
+    ) {
+      return;
+    }
+    const active = sessionManager.issueSessionCookies(req, res);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       sessionActive: true,
@@ -349,6 +497,31 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get('/api/ai/status', async (req, res) => {
     try {
       const existing = sessionManager.readSessionFromRequest(req);
+      if (!existing) {
+        if (
+          !enforceIpOnlyRateLimit(
+            req,
+            res,
+            'session-create',
+            sessionCreateLimitMax,
+            'Too many session initialization requests from this address. Please retry shortly.'
+          )
+        ) {
+          return;
+        }
+      } else {
+        if (
+          !enforceIpOnlyRateLimit(
+            req,
+            res,
+            'ai-status',
+            Math.max(baseLimitMax * 2, 60),
+            'Too many AI status checks. Please retry shortly.'
+          )
+        ) {
+          return;
+        }
+      }
       sessionManager.issueSessionCookies(req, res, existing ?? undefined);
       const status = await aiService.getStatus();
       res.setHeader('Cache-Control', 'no-store');
@@ -387,7 +560,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.get('/api/public-apis/ping', async (req, res) => {
     if (
-      !enforceRouteRateLimit(
+      !enforceLayeredRouteRateLimit(
         req,
         res,
         'public-ping',
@@ -409,7 +582,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.get('/api/tts', async (req, res) => {
     try {
       if (
-        !enforceRouteRateLimit(
+        !enforceLayeredRouteRateLimit(
           req,
           res,
           'tts',
@@ -450,7 +623,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.get('/api/vocab/countries', async (req, res) => {
     if (
-      !enforceRouteRateLimit(
+      !enforceLayeredRouteRateLimit(
         req,
         res,
         'countries',
@@ -481,7 +654,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post('/api/vocab/translate-sentence', async (req, res) => {
     try {
       if (
-        !enforceRouteRateLimit(
+        !enforceLayeredRouteRateLimit(
           req,
           res,
           'translate',
@@ -519,7 +692,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post('/api/vocab/lookup', async (req, res) => {
     try {
       if (
-        !enforceRouteRateLimit(
+        !enforceLayeredRouteRateLimit(
           req,
           res,
           'vocab-lookup',
@@ -564,12 +737,13 @@ export function createApp(options: CreateAppOptions = {}) {
     sessionAndCsrfGuard,
     (req, res, next) => {
       if (
-        !enforceRouteRateLimit(
+        !enforceLayeredRouteRateLimit(
           req,
           res,
           'doc-analyze',
           options.rateLimitMax ?? 15,
-          'Too many document upload/analysis requests. Please wait a moment before trying again.'
+          'Too many document upload/analysis requests. Please wait a moment before trying again.',
+          { includeGlobalExpensive: true, ipMultiplier: 2 }
         )
       ) {
         return;
@@ -602,6 +776,14 @@ export function createApp(options: CreateAppOptions = {}) {
         });
         return;
       }
+
+      const abortController = new AbortController();
+      const onDisconnect = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onDisconnect);
 
       try {
         if (!req.file) {
@@ -654,7 +836,10 @@ export function createApp(options: CreateAppOptions = {}) {
           req.body?.externalTransferConfirmed === 'true' ||
           req.body?.externalTransferConfirmed === true;
 
-        const extracted = await extractDocumentFromBuffer(req.file.buffer, safeName, fileType);
+        const extracted = await extractDocumentFromBuffer(req.file.buffer, safeName, fileType, {
+          timeoutMs: extractionTimeoutMs,
+          signal: abortController.signal,
+        });
 
         if (!extracted.cleanText) {
           res.status(422).json({
@@ -685,21 +870,26 @@ export function createApp(options: CreateAppOptions = {}) {
           externalTransferConfirmed,
         });
 
-        res.setHeader('Cache-Control', 'no-store');
-        res.json({
-          document: extracted,
-          analysis,
-        });
+        if (!res.writableEnded) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            document: extracted,
+            analysis,
+          });
+        }
       } catch (err) {
-        const safeMessage =
-          err instanceof Error &&
-          /password|encrypted|invalid|corrupt|slides|missing|limit|timed out|worksheets|suspicious/i.test(
-            err.message
-          )
-            ? err.message
-            : 'Document extraction failed. Please verify the file is valid and unencrypted.';
-        res.status(422).json({ error: safeMessage });
+        if (!res.writableEnded) {
+          const safeMessage =
+            err instanceof Error &&
+            /password|encrypted|invalid|corrupt|slides|missing|limit|timed out|cancelled|stopped|worksheets|suspicious/i.test(
+              err.message
+            )
+              ? err.message
+              : 'Document extraction failed. Please verify the file is valid and unencrypted.';
+          res.status(422).json({ error: safeMessage });
+        }
       } finally {
+        res.off('close', onDisconnect);
         releaseSlot();
       }
     }
@@ -708,12 +898,13 @@ export function createApp(options: CreateAppOptions = {}) {
   app.post('/api/documents/ask', sessionAndCsrfGuard, async (req: AuthenticatedRequest, res) => {
     try {
       if (
-        !enforceRouteRateLimit(
+        !enforceLayeredRouteRateLimit(
           req,
           res,
           'doc-ask',
           options.rateLimitMax ?? 30,
-          'Too many document question requests. Please wait a moment before trying again.'
+          'Too many document question requests. Please wait a moment before trying again.',
+          { includeGlobalExpensive: true, ipMultiplier: 2 }
         )
       ) {
         return;
@@ -806,7 +997,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.delete('/api/documents/:id', sessionAndCsrfGuard, (req: AuthenticatedRequest, res) => {
     if (
-      !enforceRouteRateLimit(
+      !enforceLayeredRouteRateLimit(
         req,
         res,
         'doc-delete',

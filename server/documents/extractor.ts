@@ -1,531 +1,141 @@
-import crypto from 'node:crypto';
-import ExcelJS from 'exceljs';
-import JSZip from 'jszip';
-import type { DocumentChunk, DocumentMetadata, ExtractedDocument } from '../ai/AIProvider.ts';
+import { Worker } from 'node:worker_threads';
+import type { ExtractedDocument } from '../ai/AIProvider.ts';
+import { MAX_EXTRACTION_MS, sanitizeFileName } from './extractorCore.ts';
 
-const MAX_PDF_PAGES = 120;
-const MAX_ARCHIVE_ENTRIES = 600;
-const MAX_DECOMPRESSED_XML_BYTES = 25 * 1024 * 1024;
-const MAX_EXTRACTION_MS = 15_000;
-const MAX_CHUNKS = 250;
-const MAX_ZIP_EXPANSION_RATIO = 120;
+export { sanitizeFileName, cleanExtractedText } from './extractorCore.ts';
 
-function decodeXmlEntities(input: string): string {
-  return input
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'");
+export interface ExtractDocumentOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Internal test seam to verify real Worker cancellation under synchronous CPU hang */
+  simulateHangMs?: number;
 }
 
-export function sanitizeFileName(rawName: string): string {
-  const base = rawName.split(/[/\\]/).pop() ?? 'document';
-  const cleaned = base.replace(/[\u0000-\u001F\u007F<>:"|?*]/g, '_').trim();
-  return cleaned.slice(0, 140) || 'document';
-}
+type WorkerResponse =
+  | { ok: true; document: ExtractedDocument }
+  | { ok: false; error: string };
 
-export function cleanExtractedText(raw: string): string {
-  return raw
-    .replace(/\u0000/g, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-function detectLanguageHint(text: string): string {
-  const sample = text.slice(0, 2000).toLowerCase();
-  if (/[\u0600-\u06FF]/.test(sample)) {
-    return /[ٹڈڑںےہ]/.test(sample) ? 'Urdu / Arabic Script' : 'Arabic';
-  }
-  if (/[\u3040-\u309F\u30A0-\u30FF]/.test(sample)) return 'Japanese';
-  if (/[\uAC00-\uD7AF]/.test(sample)) return 'Korean';
-  if (/[\u4E00-\u9FFF]/.test(sample)) return 'Chinese';
-  if (/[\u0400-\u04FF]/.test(sample)) return 'Russian';
-  if (/\b(der|die|das|und|ist|ein|eine|nicht|mit|für|auf)\b/.test(sample) || /[äöüß]/.test(sample)) {
-    return 'German';
-  }
-  if (/\b(le|la|les|et|est|une|dans|pour|avec|vous)\b/.test(sample)) return 'French';
-  if (/\b(el|la|los|las|es|una|para|con|por|que)\b/.test(sample)) return 'Spanish';
-  return 'English / Mixed';
-}
-
-function chunkTextUnits(
-  units: { sourceRef: string; text: string }[],
-  maxChunkChars = 750
-): DocumentChunk[] {
-  const chunks: DocumentChunk[] = [];
-  let index = 0;
-
-  for (const unit of units) {
-    if (chunks.length >= MAX_CHUNKS) break;
-    const cleaned = cleanExtractedText(unit.text);
-    if (!cleaned) continue;
-
-    if (cleaned.length <= maxChunkChars) {
-      chunks.push({
-        id: `chunk-${index}`,
-        index,
-        sourceRef: unit.sourceRef,
-        text: cleaned,
-        wordCount: cleaned.split(/\s+/).filter(Boolean).length,
-      });
-      index += 1;
-      continue;
-    }
-
-    const sentences = cleaned.split(/(?<=[.!?۔\n])\s+/);
-    let buffer = '';
-    for (const sentence of sentences) {
-      if (chunks.length >= MAX_CHUNKS) break;
-      if ((buffer + ' ' + sentence).trim().length > maxChunkChars && buffer.trim().length > 0) {
-        const chunkBody = buffer.trim();
-        chunks.push({
-          id: `chunk-${index}`,
-          index,
-          sourceRef: unit.sourceRef,
-          text: chunkBody,
-          wordCount: chunkBody.split(/\s+/).filter(Boolean).length,
-        });
-        index += 1;
-        buffer = sentence;
-      } else {
-        buffer = buffer ? `${buffer} ${sentence}` : sentence;
-      }
-    }
-    if (buffer.trim() && chunks.length < MAX_CHUNKS) {
-      const chunkBody = buffer.trim();
-      chunks.push({
-        id: `chunk-${index}`,
-        index,
-        sourceRef: unit.sourceRef,
-        text: chunkBody,
-        wordCount: chunkBody.split(/\s+/).filter(Boolean).length,
-      });
-      index += 1;
-    }
-  }
-
-  return chunks;
-}
-
-function isEncryptedCFBOfficeBuffer(buffer: Buffer): boolean {
-  return (
-    buffer.length >= 8 &&
-    buffer[0] === 0xd0 &&
-    buffer[1] === 0xcf &&
-    buffer[2] === 0x11 &&
-    buffer[3] === 0xe0
-  );
-}
-
-function isSuspiciousZipEntryPath(entryName: string): boolean {
-  if (!entryName || entryName.includes('\u0000')) return true;
-  if (entryName.startsWith('/') || entryName.startsWith('\\')) return true;
-  if (/^[a-zA-Z]:/.test(entryName)) return true;
-  const parts = entryName.split(/[/\\]/);
-  return parts.some((p) => p === '..');
-}
-
-async function validateAndLoadOfficeZip(
-  buffer: Buffer,
-  formatLabel: 'DOCX' | 'XLSX' | 'PPTX'
-): Promise<JSZip> {
-  if (isEncryptedCFBOfficeBuffer(buffer)) {
-    throw new Error(
-      `This ${formatLabel} document appears to be password-protected or encrypted. Please unlock it before uploading.`
-    );
-  }
-
-  let zip: JSZip;
-  try {
-    zip = await JSZip.loadAsync(buffer);
-  } catch {
-    throw new Error(`Invalid ${formatLabel} archive. Please upload a valid file.`);
-  }
-
-  if (zip.file('EncryptionInfo') || zip.file('EncryptedPackage')) {
-    throw new Error(
-      `This ${formatLabel} document is encrypted or password-protected. Please remove the password and try again.`
-    );
-  }
-
-  const entries = Object.values(zip.files);
-  if (entries.length === 0) {
-    throw new Error(`Invalid ${formatLabel} archive: archive contains no entries.`);
-  }
-  if (entries.length > MAX_ARCHIVE_ENTRIES) {
-    throw new Error(
-      `Invalid ${formatLabel} archive: exceeds safe limit of ${MAX_ARCHIVE_ENTRIES} archive entries.`
-    );
-  }
-
-  let declaredUncompressedTotal = 0;
-  for (const entry of entries) {
-    if (isSuspiciousZipEntryPath(entry.name)) {
-      throw new Error(`Invalid ${formatLabel} archive: suspicious entry path rejected.`);
-    }
-    const internal = entry as unknown as { _data?: { uncompressedSize?: number } };
-    const uSize = internal._data?.uncompressedSize;
-    if (typeof uSize === 'number' && Number.isFinite(uSize) && uSize > 0) {
-      declaredUncompressedTotal += uSize;
-    }
-  }
-
-  if (declaredUncompressedTotal > MAX_DECOMPRESSED_XML_BYTES) {
-    throw new Error(
-      `Invalid ${formatLabel} archive: uncompressed size exceeds safe 25 MB limit.`
-    );
-  }
-
-  const compressedLen = Math.max(1, buffer.byteLength);
-  if (
-    declaredUncompressedTotal > 1024 * 1024 &&
-    declaredUncompressedTotal / compressedLen > MAX_ZIP_EXPANSION_RATIO
-  ) {
-    throw new Error(
-      `Invalid ${formatLabel} archive: suspicious ZIP expansion ratio rejected.`
-    );
-  }
-
-  return zip;
-}
-
-async function extractPdfUnits(buffer: Buffer): Promise<{
-  units: { sourceRef: string; text: string }[];
-  unitCount: number;
-}> {
-  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const uint8 = new Uint8Array(buffer);
-  const loadingTask = pdfjs.getDocument({
-    data: uint8,
-    useSystemFonts: true,
-    disableFontFace: true,
-    verbosity: 0,
-  });
-
-  let pdf: Awaited<typeof loadingTask.promise> | null = null;
-  try {
-    pdf = await loadingTask.promise;
-    if (pdf.numPages > MAX_PDF_PAGES) {
-      throw new Error(
-        `PDF page count (${pdf.numPages}) exceeds the safe ${MAX_PDF_PAGES}-page limit.`
-      );
-    }
-
-    const units: { sourceRef: string; text: string }[] = [];
-
-    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
-      const page = await pdf.getPage(pageNum);
-      try {
-        const content = await page.getTextContent();
-        const pageText = content.items
-          .map((item) => ('str' in item ? item.str : ''))
-          .join(' ');
-        const cleaned = cleanExtractedText(pageText);
-        if (cleaned) {
-          units.push({ sourceRef: `Page ${pageNum}`, text: cleaned });
-        }
-      } finally {
-        page.cleanup();
-      }
-    }
-
-    return { units, unitCount: pdf.numPages };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const name = err instanceof Error ? err.name : '';
-    if (name === 'PasswordException' || /password|encrypted/i.test(message)) {
-      throw new Error(
-        'This PDF is password-protected or encrypted. Please remove the password protection and try again.'
-      );
-    }
-    if (/exceeds the safe \d+-page limit/i.test(message)) {
-      throw new Error(message);
-    }
-    throw new Error('Could not parse this PDF file. Please verify it is a valid, uncorrupted PDF.');
-  } finally {
-    await pdf?.destroy().catch(() => {});
-    await loadingTask.destroy().catch(() => {});
-  }
-}
-
-function extractTextFromParagraphXml(pXml: string): string {
-  const textRuns = [...pXml.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)].map((m) =>
-    decodeXmlEntities(m[1])
-  );
-  return cleanExtractedText(textRuns.join(''));
-}
-
-async function extractDocxUnits(buffer: Buffer): Promise<{
-  units: { sourceRef: string; text: string }[];
-  unitCount: number;
-}> {
-  const zip = await validateAndLoadOfficeZip(buffer, 'DOCX');
-
-  const docFile = zip.file('word/document.xml');
-  if (!docFile) {
-    throw new Error('Invalid DOCX archive: missing word/document.xml');
-  }
-
-  const rawBytes = await docFile.async('uint8array');
-  if (rawBytes.byteLength > MAX_DECOMPRESSED_XML_BYTES) {
-    throw new Error('Invalid DOCX archive: decompressed XML content exceeds safe 25 MB limit.');
-  }
-  const xml = new TextDecoder('utf-8').decode(rawBytes);
-
-  const blocks: string[] = [];
-  const tablePlaceholders: string[] = [];
-  const xmlWithTablesReplaced = xml.replace(/<w:tbl[\s\S]*?<\/w:tbl>/g, (tableXml) => {
-    const rows = tableXml.match(/<w:tr[\s\S]*?<\/w:tr>/g) ?? [];
-    const formattedRows: string[] = [];
-    for (const rowXml of rows) {
-      const cells = rowXml.match(/<w:tc[\s\S]*?<\/w:tc>/g) ?? [];
-      const cellTexts = cells
-        .map((cellXml) => {
-          const ps = cellXml.match(/<w:p[\s\S]*?<\/w:p>/g) ?? [];
-          return ps.map(extractTextFromParagraphXml).filter(Boolean).join(' ');
-        })
-        .filter(Boolean);
-      if (cellTexts.length > 0) {
-        formattedRows.push(cellTexts.join(' | '));
-      }
-    }
-    const token = `__LINGUA_TBL_${tablePlaceholders.length}__`;
-    tablePlaceholders.push(formattedRows.join('\n'));
-    return `<w:p><w:r><w:t>${token}</w:t></w:r></w:p>`;
-  });
-
-  const paragraphMatches = xmlWithTablesReplaced.match(/<w:p[\s\S]*?<\/w:p>/g) ?? [];
-  for (const pXml of paragraphMatches) {
-    const joined = extractTextFromParagraphXml(pXml);
-    if (!joined) continue;
-    const tblMatch = joined.match(/^__LINGUA_TBL_(\d+)__$/);
-    if (tblMatch) {
-      const tableText = tablePlaceholders[Number(tblMatch[1])];
-      if (tableText) blocks.push(tableText);
-    } else {
-      blocks.push(joined);
-    }
-  }
-
-  const units: { sourceRef: string; text: string }[] = [];
-  const sectionSize = 8;
-  for (let i = 0; i < blocks.length; i += sectionSize) {
-    const sectionIndex = Math.floor(i / sectionSize) + 1;
-    units.push({
-      sourceRef: `Section ${sectionIndex}`,
-      text: blocks.slice(i, i + sectionSize).join('\n'),
-    });
-  }
-
-  return { units, unitCount: Math.max(1, units.length) };
-}
-
-function readSafeExcelCellText(cell: ExcelJS.Cell): string {
-  const val = cell.value;
-  if (val === null || val === undefined) return '';
-  if (typeof val === 'string') return val.trim();
-  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
-  if (val instanceof Date) return val.toISOString();
-  if (typeof val === 'object') {
-    if ('richText' in val && Array.isArray(val.richText)) {
-      return val.richText
-        .map((part) => (typeof part.text === 'string' ? part.text : ''))
-        .join('')
-        .trim();
-    }
-    if ('result' in val && val.result !== undefined && val.result !== null) {
-      return String(val.result).trim();
-    }
-    if ('text' in val && typeof val.text === 'string') {
-      return val.text.trim();
-    }
-  }
-  return '';
-}
-
-async function extractXlsxUnits(buffer: Buffer): Promise<{
-  units: { sourceRef: string; text: string }[];
-  unitCount: number;
-}> {
-  // Pre-validate archive structure in JSZip before loading into ExcelJS memory
-  const zip = await validateAndLoadOfficeZip(buffer, 'XLSX');
-
-  // Verify decompressed XML size across key XLSX XML parts to defeat ZIP bombs
-  let xmlByteSum = 0;
-  for (const [entryName, file] of Object.entries(zip.files)) {
-    if (file.dir || !entryName.toLowerCase().endsWith('.xml')) continue;
-    const chunk = await file.async('uint8array');
-    xmlByteSum += chunk.byteLength;
-    if (xmlByteSum > MAX_DECOMPRESSED_XML_BYTES) {
-      throw new Error('Invalid XLSX archive: decompressed XML exceeds safe 25 MB limit.');
-    }
-  }
-
-  const workbook = new ExcelJS.Workbook();
-  try {
-    await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
-    if (/password|encrypt/i.test(msg)) {
-      throw new Error('This Excel file is password-protected. Please remove the password and try again.');
-    }
-    throw new Error('Invalid XLSX spreadsheet. Please upload a valid .xlsx file.');
-  }
-
-  if (workbook.worksheets.length === 0) {
-    throw new Error('Invalid XLSX spreadsheet: workbook contains no worksheets.');
-  }
-
-  const units: { sourceRef: string; text: string }[] = [];
-  const MAX_SHEETS = 50;
-  const MAX_ROWS_PER_SHEET = 10_000;
-  const MAX_COLS_PER_ROW = 100;
-
-  for (const worksheet of workbook.worksheets.slice(0, MAX_SHEETS)) {
-    const lines: string[] = [];
-    let rowsRead = 0;
-
-    worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-      if (rowNumber > MAX_ROWS_PER_SHEET || rowsRead >= MAX_ROWS_PER_SHEET) return;
-      rowsRead += 1;
-
-      const cellTexts: string[] = [];
-      const colLimit = Math.min(row.cellCount || MAX_COLS_PER_ROW, MAX_COLS_PER_ROW);
-      for (let colIdx = 1; colIdx <= colLimit; colIdx += 1) {
-        const text = readSafeExcelCellText(row.getCell(colIdx));
-        if (text) cellTexts.push(text);
-      }
-      if (cellTexts.length > 0) {
-        lines.push(cellTexts.join(' | '));
-      }
-    });
-
-    if (lines.length > 0) {
-      units.push({
-        sourceRef: `Sheet: ${worksheet.name}`,
-        text: lines.join('\n'),
-      });
-    }
-  }
-
-  return { units, unitCount: workbook.worksheets.length };
-}
-
-async function extractPptxUnits(buffer: Buffer): Promise<{
-  units: { sourceRef: string; text: string }[];
-  unitCount: number;
-}> {
-  const zip = await validateAndLoadOfficeZip(buffer, 'PPTX');
-
-  const slidePaths = Object.keys(zip.files)
-    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
-    .sort((a, b) => {
-      const numA = Number(a.match(/slide(\d+)\.xml/)?.[1] ?? 0);
-      const numB = Number(b.match(/slide(\d+)\.xml/)?.[1] ?? 0);
-      return numA - numB;
-    });
-
-  if (slidePaths.length === 0) {
-    throw new Error('Invalid PPTX archive: no slides found');
-  }
-  if (slidePaths.length > 250) {
-    throw new Error('Invalid PPTX archive: exceeds safe 250-slide limit.');
-  }
-
-  let totalSlideBytes = 0;
-  const units: { sourceRef: string; text: string }[] = [];
-  for (const slidePath of slidePaths) {
-    const slideNum = slidePath.match(/slide(\d+)\.xml/)?.[1] ?? '?';
-    const rawBytes = await zip.file(slidePath)!.async('uint8array');
-    totalSlideBytes += rawBytes.byteLength;
-    if (totalSlideBytes > MAX_DECOMPRESSED_XML_BYTES) {
-      throw new Error('Invalid PPTX archive: decompressed XML content exceeds safe 25 MB limit.');
-    }
-    const xml = new TextDecoder('utf-8').decode(rawBytes);
-    const textRuns = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)].map((m) =>
-      decodeXmlEntities(m[1])
-    );
-    const cleaned = cleanExtractedText(textRuns.join(' '));
-    if (cleaned) {
-      units.push({
-        sourceRef: `Slide ${slideNum}`,
-        text: cleaned,
-      });
-    }
-  }
-
-  return { units, unitCount: slidePaths.length };
-}
+const WORKER_SCRIPT_URL = new URL('./extractionWorker.ts', import.meta.url);
 
 export async function extractDocumentFromBuffer(
   buffer: Buffer,
   rawFileName: string,
   fileType: 'pdf' | 'docx' | 'xlsx' | 'pptx',
-  timeoutMs = MAX_EXTRACTION_MS
+  timeoutOrOptions: number | ExtractDocumentOptions = MAX_EXTRACTION_MS
 ): Promise<ExtractedDocument> {
+  const opts: ExtractDocumentOptions =
+    typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+
+  const timeoutMs = opts.timeoutMs ?? MAX_EXTRACTION_MS;
   const fileName = sanitizeFileName(rawFileName);
 
-  const runExtraction = async () => {
-    if (fileType === 'pdf') {
-      const res = await extractPdfUnits(buffer);
-      return { ...res, unitLabel: 'pages' as const };
-    }
-    if (fileType === 'docx') {
-      const res = await extractDocxUnits(buffer);
-      return { ...res, unitLabel: 'sections' as const };
-    }
-    if (fileType === 'xlsx') {
-      const res = await extractXlsxUnits(buffer);
-      return { ...res, unitLabel: 'sheets' as const };
-    }
-    const res = await extractPptxUnits(buffer);
-    return { ...res, unitLabel: 'slides' as const };
-  };
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error('Document parsing timed out. Please try a smaller or simpler file.'));
-    }, timeoutMs);
-  });
-
-  let extractionResult: {
-    units: { sourceRef: string; text: string }[];
-    unitCount: number;
-    unitLabel: DocumentMetadata['unitLabel'];
-  };
-
-  try {
-    extractionResult = await Promise.race([runExtraction(), timeoutPromise]);
-  } finally {
-    if (timer) clearTimeout(timer);
+  if (opts.signal?.aborted) {
+    throw new Error('Document parsing was aborted before execution started.');
   }
 
-  const { units, unitCount, unitLabel } = extractionResult;
+  // Pass a dedicated copy of the uploaded bytes so caller memory is never detached or mutated
+  const workerBytes = new Uint8Array(buffer.byteLength);
+  workerBytes.set(buffer);
 
-  const cleanText = cleanExtractedText(
-    units.map((u) => `[${u.sourceRef}]\n${u.text}`).join('\n\n')
-  );
-  const chunks = chunkTextUnits(units);
-  const wordCount = cleanText ? cleanText.split(/\s+/).filter(Boolean).length : 0;
+  return new Promise<ExtractedDocument>((resolve, reject) => {
+    const worker = new Worker(WORKER_SCRIPT_URL, {
+      workerData: {
+        bytes: workerBytes,
+        fileName,
+        fileType,
+        simulateHangMs: opts.simulateHangMs,
+      },
+      resourceLimits: {
+        maxOldGenerationSizeMb: 256,
+        maxYoungGenerationSizeMb: 64,
+      },
+    });
 
-  const metadata: DocumentMetadata = {
-    id: crypto.randomUUID(),
-    fileName,
-    fileType,
-    sizeBytes: buffer.byteLength,
-    unitCount,
-    unitLabel,
-    wordCount,
-    charCount: cleanText.length,
-    extractedAt: new Date().toISOString(),
-    detectedLanguageHint: detectLanguageHint(cleanText),
-  };
+    let settled = false;
+    let cancelling = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-  return { metadata, cleanText, chunks };
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onExternalAbort);
+      }
+      worker.removeAllListeners('message');
+      worker.removeAllListeners('error');
+      worker.removeAllListeners('exit');
+    };
+
+    const forceTerminateAndReject = (reasonMessage: string) => {
+      if (settled || cancelling) return;
+      cancelling = true;
+      try {
+        worker.postMessage({ type: 'abort' });
+      } catch {
+        // Ignore if channel already closed
+      }
+      worker
+        .terminate()
+        .catch(() => 0)
+        .finally(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(reasonMessage));
+        });
+    };
+
+    const onExternalAbort = () => {
+      forceTerminateAndReject('Document parsing was cancelled.');
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      forceTerminateAndReject('Document parsing timed out. Please try a smaller or simpler file.');
+    }, timeoutMs);
+
+    worker.once('message', (msg: WorkerResponse) => {
+      if (settled || cancelling) return;
+      settled = true;
+      cleanup();
+      void worker.terminate().catch(() => 0);
+      if (msg.ok) {
+        resolve(msg.document);
+      } else {
+        reject(new Error(msg.error));
+      }
+    });
+
+    worker.once('error', (err) => {
+      if (settled || cancelling) return;
+      settled = true;
+      cleanup();
+      void worker.terminate().catch(() => 0);
+      reject(
+        new Error(
+          err instanceof Error
+            ? err.message
+            : 'Document extraction worker failed unexpectedly.'
+        )
+      );
+    });
+
+    worker.once('exit', (code) => {
+      if (settled || cancelling) return;
+      settled = true;
+      cleanup();
+      reject(
+        new Error(
+          code === 0
+            ? 'Document extraction worker exited without producing output.'
+            : 'Document extraction stopped due to memory or parser limits.'
+        )
+      );
+    });
+  });
 }

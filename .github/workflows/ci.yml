@@ -1,0 +1,67 @@
+name: LinguaMaster Security & CI Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-audit:
+    name: Typecheck, Lint, Security Tests, Dependency Audit & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Strict TypeScript check
+        run: npx tsc --noEmit --noUnusedLocals --noUnusedParameters
+
+      - name: Lint check
+        run: npm run lint
+
+      - name: Run unit, integration, and security test suite
+        run: npm test
+
+      - name: Run dependency vulnerability audit
+        run: bun audit --audit-level=moderate
+
+      - name: Verify production Vite build
+        run: npm run build
+
+  secret-scan:
+    name: Repository Secret Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scanner
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

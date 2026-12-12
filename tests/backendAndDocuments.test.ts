@@ -461,25 +461,26 @@ describe('Express Backend, Keyless AI Status & Document Lab Endpoints', () => {
   });
 
   it('handles malformed Public API responses and timeouts with safe offline fallback', async () => {
-    const service = new OnlineVocabService();
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    const mockMalformedFetch = vi.fn(async () => {
       return new Response('{malformed json', {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
     });
+    const service = new OnlineVocabService(mockMalformedFetch);
 
-    try {
-      const lookupRes = await service.lookup('Bahnhof-fallback-check', 'de', 'to-english');
-      expect(lookupRes.apiKeyRequired).toBe(false);
-      expect(lookupRes.source).toBe('offline-local-fallback');
-      expect(lookupRes.onlineUsed).toBe(false);
+    const lookupRes = await service.lookup(
+      `Bahnhof-fallback-check-${Date.now()}`,
+      'de',
+      'to-english'
+    );
+    expect(lookupRes.apiKeyRequired).toBe(false);
+    expect(lookupRes.source).toBe('offline-local-fallback');
+    expect(lookupRes.onlineUsed).toBe(false);
+    expect(mockMalformedFetch).toHaveBeenCalled();
 
-      const countries = await service.getLanguageCountries('de');
-      expect(countries.length).toBeGreaterThan(0);
-      expect(countries[0].name).toBeTruthy();
-    } finally {
-      fetchSpy.mockRestore();
-    }
+    const countries = await service.getLanguageCountries('de');
+    expect(countries.length).toBeGreaterThan(0);
+    expect(countries[0].name).toBeTruthy();
   });
 });
