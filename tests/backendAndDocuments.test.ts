@@ -212,5 +212,17 @@ describe('Express Backend, Keyless AI Status & Document Lab Endpoints', () => {
     const pingRes = await request(app).get('/api/public-apis/ping?provider=free-dict');
     expect(pingRes.status).toBe(200);
     expect(typeof pingRes.body.latencyMs).toBe('number');
+
+    const badTtsEmpty = await request(app).get('/api/tts?text=&lang=ar');
+    expect(badTtsEmpty.status).toBe(400);
+
+    const badTtsLang = await request(app).get('/api/tts?text=hello&lang=invalid_xx');
+    expect(badTtsLang.status).toBe(400);
+
+    const ttsRes = await request(app).get(`/api/tts?text=${encodeURIComponent('بَا')}&lang=ar-SA`);
+    expect([200, 503]).toContain(ttsRes.status);
+    if (ttsRes.status === 200) {
+      expect(ttsRes.headers['content-type']).toContain('audio/mpeg');
+    }
   });
 });

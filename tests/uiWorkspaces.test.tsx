@@ -12,6 +12,11 @@ import { QuickJumpModal } from '../src/components/QuickJumpModal';
 import { VocabularyAndRevisionView } from '../src/components/VocabularyAndRevisionView';
 import { getLocalDateKey } from '../src/utils/dateUtils';
 import { createDefaultState } from '../src/utils/indexedDbStore';
+import {
+  normalizeArabicTtsText,
+  selectBestVoice,
+  speakText,
+} from '../src/utils/speechEngine';
 import { calculateStudyStreak } from '../src/utils/studyMetrics';
 
 describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
@@ -218,7 +223,7 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
       );
 
       fireEvent.click(screen.getByRole('button', { name: /Baa \(باء\)/i }));
-      expect(spokenTexts[spokenTexts.length - 1]).toBe('بَاء');
+      expect(spokenTexts[spokenTexts.length - 1]).toBe('بَا');
 
       fireEvent.click(screen.getByRole('button', { name: /Hear Word/i }));
       expect(spokenTexts[spokenTexts.length - 1]).toBe('بَيْت');
@@ -622,6 +627,86 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
     expect(screen.getByText(/Created by Mahad Hussain/i)).toBeInTheDocument();
     const mailLink = screen.getByRole('link', { name: /mahad59632@gmail\.com/i });
     expect(mailLink).toHaveAttribute('href', 'mailto:mahad59632@gmail.com');
+  });
+
+  it('normalizes isolated Arabic letters, strips trailing tanween, filters generic voices, and uses 3-tier Audio TTS fallback', () => {
+    expect(normalizeArabicTtsText('ب')).toBe('بَا');
+    expect(normalizeArabicTtsText('ت')).toBe('تَا');
+    expect(normalizeArabicTtsText('بَاء')).toBe('بَا');
+    expect(normalizeArabicTtsText('تَاء')).toBe('تَا');
+    expect(normalizeArabicTtsText('ثَاء')).toBe('ثَا');
+    expect(normalizeArabicTtsText('حَاء')).toBe('حَا');
+    expect(normalizeArabicTtsText('قَلَمٌ')).toBe('قَلَم');
+    expect(normalizeArabicTtsText('بً', { preserveTanween: true })).toBe('بً');
+
+    // Generic fallback voices are rejected as low quality for Arabic
+    const genericRes = selectBestVoice(
+      [{ name: 'eSpeak Arabic', lang: 'ar', localService: true } as SpeechSynthesisVoice],
+      'ar-SA'
+    );
+    expect(genericRes.isHighQuality).toBe(false);
+
+    const hqRes = selectBestVoice(
+      [
+        {
+          name: 'Microsoft Hamed Online (Natural) - Arabic (Saudi Arabia)',
+          lang: 'ar-SA',
+          localService: false,
+        } as SpeechSynthesisVoice,
+      ],
+      'ar-SA'
+    );
+    expect(hqRes.isHighQuality).toBe(true);
+
+    // 3-tier priority: human audioUrl -> neural speechSynthesis -> /api/tts Audio stream
+    const createdUrls: string[] = [];
+    const origAudio = globalThis.Audio;
+    const origSynth = window.speechSynthesis;
+    globalThis.Audio = class {
+      src: string;
+      playbackRate = 1;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.src = url;
+        createdUrls.push(url);
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {}
+    } as unknown as typeof Audio;
+
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: {
+        cancel: vi.fn(),
+        speak: vi.fn(),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        getVoices: () => [{ name: 'eSpeak Arabic', lang: 'ar', localService: true }],
+      },
+    });
+
+    try {
+      // Tier 1: Human audio URL takes priority
+      speakText('قَلَمٌ', 'ar-SA', {
+        audioUrl: 'https://upload.wikimedia.org/example.ogg',
+      });
+      expect(createdUrls[0]).toBe('https://upload.wikimedia.org/example.ogg');
+
+      // Tier 3: With no high-quality Arabic voice, streams /api/tts with normalized phonetic text
+      speakText('ب', 'ar-SA');
+      expect(createdUrls[1]).toContain('/api/tts?');
+      expect(createdUrls[1]).toContain(encodeURIComponent('بَا'));
+      expect(createdUrls[1]).toContain('lang=ar');
+    } finally {
+      globalThis.Audio = origAudio;
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: origSynth,
+      });
+    }
   });
 });
 

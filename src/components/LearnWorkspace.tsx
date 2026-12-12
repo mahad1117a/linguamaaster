@@ -119,11 +119,17 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
     };
   }, [lang.speechLocale]);
 
-  const playAudio = (text: string, slow = false, onDone?: () => void) => {
+  const playAudio = (
+    text: string,
+    slow = false,
+    onDone?: () => void,
+    preserveTanween = false
+  ) => {
     setIsSpeaking(true);
     speakText(text, lang.speechLocale, {
       rate: slow ? 0.7 : playbackRate,
       voiceName: voiceReport.activeVoiceName,
+      preserveTanween,
       onEnd: () => {
         setIsSpeaking(false);
         onDone?.();
@@ -820,7 +826,9 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                           </span>
                           <button
                             type="button"
-                            onClick={() => playAudio(combinedSyllable)}
+                            onClick={() =>
+                              playAudio(combinedSyllable, false, undefined, haraka.id.startsWith('tanwin'))
+                            }
                             className="px-3 py-2 rounded-lg bg-[#0F294A] hover:bg-[#173B69] text-white text-xs font-medium flex items-center gap-1.5"
                           >
                             <Volume2 className="w-3.5 h-3.5" />
@@ -836,7 +844,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                             type="button"
                             onClick={() => {
                               setSelectedHarakaIdx(idx);
-                              playAudio(`${baseGlyph}${h.mark}`);
+                              playAudio(`${baseGlyph}${h.mark}`, false, undefined, h.id.startsWith('tanwin'));
                             }}
                             className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                               selectedHarakaIdx === idx

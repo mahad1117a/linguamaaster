@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { AIService } from './server/ai/AIService.ts';
 import type { ExtractedDocument, ProviderKind } from './server/ai/AIProvider.ts';
 import { extractDocumentFromBuffer, sanitizeFileName } from './server/documents/extractor.ts';
+import { resolveTtsLangCode, synthesizeWebTtsAudio } from './server/tts/ttsService.ts';
 import {
   isSupportedVocabLanguageId,
   OnlineVocabService,
@@ -197,6 +198,36 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json(result);
     } catch {
       res.status(500).json({ ok: false, error: 'Ping check failed.' });
+    }
+  });
+
+  app.get('/api/tts', async (req, res) => {
+    try {
+      const text = typeof req.query.text === 'string' ? req.query.text.trim() : '';
+      const lang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'ar';
+      const rateRaw = typeof req.query.rate === 'string' ? Number(req.query.rate) : 1;
+      const rate = Number.isFinite(rateRaw) ? Math.min(1.5, Math.max(0.5, rateRaw)) : 1;
+
+      if (!text || text.length > 300) {
+        res.status(400).json({ error: 'Please provide TTS text (1–300 characters).' });
+        return;
+      }
+      if (!resolveTtsLangCode(lang)) {
+        res.status(400).json({ error: 'Unsupported TTS language code.' });
+        return;
+      }
+
+      const audio = await synthesizeWebTtsAudio(text, lang, rate);
+      if (!audio) {
+        res.status(503).json({ error: 'Web TTS audio stream temporarily unavailable.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', audio.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(audio.buffer);
+    } catch {
+      res.status(500).json({ error: 'TTS audio generation failed cleanly.' });
     }
   });
 

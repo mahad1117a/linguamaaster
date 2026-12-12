@@ -80,8 +80,8 @@ describe('Curriculum Completeness, Linguistic Accuracy & Kotlin Export Integrity
     }
 
     const ar = getAlphabetForLanguage('ar');
-    expect(ar[0].letterAudioText).toBe('أَلِف');
-    expect(ar[1].letterAudioText).toBe('بَاء');
+    expect(ar[0].letterAudioText).toBe('أَلِفْ');
+    expect(ar[1].letterAudioText).toBe('بَا');
     expect(ar.every((ch) => ch.letterAudioText && ch.letterAudioText !== ch.exampleWord)).toBe(true);
   });
 

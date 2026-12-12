@@ -43,7 +43,7 @@ import type {
 } from '../types/academy';
 import { getLocalDateKey } from '../utils/dateUtils';
 import { classifyRevisionQueue, computeRevisionAccuracy } from '../utils/sm2';
-import { speakText } from '../utils/speechEngine';
+import { speakText, stopSpeaking } from '../utils/speechEngine';
 
 interface VocabularyAndRevisionViewProps {
   profile: UserProfile;
@@ -201,22 +201,15 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
 
   const [flipped, setFlipped] = useState(false);
   const cardStartTimeRef = useRef<number>(Date.now());
-  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     return () => {
-      if (activeAudioRef.current) {
-        activeAudioRef.current.pause();
-        activeAudioRef.current = null;
-      }
+      stopSpeaking();
     };
   }, []);
 
   useEffect(() => {
-    if (activeAudioRef.current) {
-      activeAudioRef.current.pause();
-      activeAudioRef.current = null;
-    }
+    stopSpeaking();
     setPlayingAudioId(null);
     setCountriesList([]);
     setCountriesFilter('');
@@ -506,39 +499,13 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
   };
 
   const handlePlayAudio = (id: string, url?: string, fallbackWord?: string) => {
-    if (activeAudioRef.current) {
-      activeAudioRef.current.pause();
-      activeAudioRef.current = null;
-    }
-    if (url && typeof Audio !== 'undefined') {
-      try {
-        setPlayingAudioId(id);
-        const audio = new Audio(url);
-        activeAudioRef.current = audio;
-        audio.onended = () => {
-          setPlayingAudioId(null);
-          if (activeAudioRef.current === audio) activeAudioRef.current = null;
-        };
-        audio.onerror = () => {
-          setPlayingAudioId(null);
-          if (activeAudioRef.current === audio) activeAudioRef.current = null;
-          if (fallbackWord) speakText(fallbackWord, lang.speechLocale);
-        };
-        const playPromise = audio.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(() => {
-            setPlayingAudioId(null);
-            if (activeAudioRef.current === audio) activeAudioRef.current = null;
-            if (fallbackWord) speakText(fallbackWord, lang.speechLocale);
-          });
-        }
-      } catch {
-        setPlayingAudioId(null);
-        if (fallbackWord) speakText(fallbackWord, lang.speechLocale);
-      }
-    } else if (fallbackWord) {
-      speakText(fallbackWord, lang.speechLocale);
-    }
+    setPlayingAudioId(id);
+    speakText(fallbackWord || '', lang.speechLocale, {
+      audioUrl: url,
+      onEnd: () => {
+        setPlayingAudioId((prev) => (prev === id ? null : prev));
+      },
+    });
   };
 
   const handleTranslateSentence = async () => {
