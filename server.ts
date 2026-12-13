@@ -1,5 +1,4 @@
 import 'dotenv/config';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
@@ -12,7 +11,7 @@ import type { ExtractedDocument, ProviderKind } from './server/ai/AIProvider.ts'
 import { extractDocumentFromBuffer, sanitizeFileName } from './server/documents/extractor.ts';
 import { validateServerEnvironment } from './server/security/envCheck.ts';
 import { parseValidatedFallbackDocument } from './server/security/fallbackSchema.ts';
-import { generateCorrelationId, logSecurityEvent } from './server/security/logger.ts';
+import { generateCorrelationId, logSecurityEvent, redactSensitiveData } from './server/security/logger.ts';
 import {
   BoundedMemoryRateLimitStore,
   ConcurrencyLimiter,
@@ -1231,9 +1230,10 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     const errMsg = err instanceof Error ? err.message : 'Unexpected server error';
-    console.error(`[server-error] requestId=${reqId} path=${req.path} msg=${errMsg}`);
+    const safeErrMsg = String(redactSensitiveData(errMsg));
+    console.error(`[server-error] requestId=${reqId} path=${req.path} msg=${safeErrMsg}`);
     res.status(500).json({
-      error: !isProd && err instanceof Error ? err.message : 'An unexpected server error occurred.',
+      error: !isProd && err instanceof Error ? safeErrMsg : 'An unexpected server error occurred.',
       requestId: reqId,
     });
   });
@@ -1305,6 +1305,12 @@ async function startServer() {
       }) as typeof res.write;
 
       res.end = ((chunk?: unknown, encodingOrCb?: unknown, cb?: unknown) => {
+        const callback =
+          typeof encodingOrCb === 'function'
+            ? (encodingOrCb as () => void)
+            : typeof cb === 'function'
+            ? (cb as () => void)
+            : undefined;
         if (bypassed || (!shouldCompress() && chunks.length === 0)) {
           return origEnd(chunk as never, encodingOrCb as never, cb as never);
         }
@@ -1317,7 +1323,7 @@ async function startServer() {
         }
         const combined = Buffer.concat(chunks);
         if (combined.byteLength < 512) {
-          return origEnd(combined, typeof cb === 'function' ? (cb as () => void) : undefined);
+          return origEnd(combined, callback);
         }
         try {
           const compressed = useBrotli
@@ -1326,9 +1332,9 @@ async function startServer() {
           res.removeHeader('Content-Length');
           res.setHeader('Content-Encoding', useBrotli ? 'br' : 'gzip');
           res.setHeader('Vary', 'Accept-Encoding');
-          return origEnd(compressed, typeof cb === 'function' ? (cb as () => void) : undefined);
+          return origEnd(compressed, callback);
         } catch {
-          return origEnd(combined, typeof cb === 'function' ? (cb as () => void) : undefined);
+          return origEnd(combined, callback);
         }
       }) as typeof res.end;
 

@@ -148,6 +148,12 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
       );
     }
 
+    if (signal.aborted) {
+      const abortErr = new Error('Document parsing cancelled by user.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
     return new Promise<ClientExtractedDocument>((resolve, reject) => {
       const worker = new Worker(
         new URL('../workers/documentParser.worker.ts', import.meta.url),
@@ -158,7 +164,9 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
       const onAbort = () => {
         worker.terminate();
         activeWorkerRef.current = null;
-        reject(new Error('Document parsing cancelled by user.'));
+        const abortErr = new Error('Document parsing cancelled by user.');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
       };
       signal.addEventListener('abort', onAbort, { once: true });
 
@@ -233,6 +241,8 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
     setProgressPercent(8);
     setProgressMessage('Starting document pipeline...');
 
+    let hasWorkerDoc = false;
+
     try {
       // Phase 1: Off-thread Web Worker extraction & client validation (0 KB initial bundle cost)
       let workerDoc: ClientExtractedDocument | null = null;
@@ -249,6 +259,7 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
       }
 
       if (workerDoc) {
+        hasWorkerDoc = true;
         const localAnalysis = analyzeDocumentLocallyClient(workerDoc, lang.englishName);
         setExtractedDoc(workerDoc);
         setAnalysis(localAnalysis);
@@ -310,11 +321,14 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
       setExerciseAnswers({});
       setDocTab('summary');
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
       if (err instanceof DocumentParsingError) {
         setErrorInfo({ code: err.code, message: err.message });
       } else if (err instanceof TypeError) {
         setBackendOffline(true);
-        if (!extractedDoc) {
+        if (!hasWorkerDoc) {
           setErrorInfo({
             message:
               'Document server is currently offline or unreachable. Reconnect to use server AI providers; local Rule-Based extraction works in-browser.',
@@ -326,7 +340,9 @@ export const DocumentLabView: React.FC<DocumentLabViewProps> = ({
         });
       }
     } finally {
-      setUploading(false);
+      if (activeAbortRef.current === controller) {
+        setUploading(false);
+      }
     }
   };
 

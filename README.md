@@ -1,7 +1,7 @@
 # LinguaMaster v4.0.1
 
 > **Every Language. From Zero to Fluent.**  
-> An offline-first, zero-API-key multilingual learning academy offering complete **CEFR A1–B2** tracks across **15 languages**, bilingual **English & Urdu (`اردو`)** RTL support, a **3-tier Arabic & multilingual Text-to-Speech engine**, **SM-2 spaced repetition**, **Document Lab** study tools, **PWA / Android export**, and a built-in client- and server-side security layer.
+> An offline-first, zero-API-key multilingual learning academy offering complete **CEFR A1–B2** tracks across **15 languages**, bilingual **English & Urdu (`اردو`)** RTL support, a **3-tier Arabic & multilingual Text-to-Speech engine**, **SM-2 spaced repetition**, a worker-isolated **Document Lab**, **PWA / Android** support, and layered server-side security hardening.
 
 ---
 
@@ -14,9 +14,9 @@
   - [3-Tier Arabic & Multilingual Text-to-Speech Fallback Engine](#3-tier-arabic--multilingual-text-to-speech-fallback-engine)
   - [Vocabulary Library, SM-2 Revision & Keyless Online Lookup](#vocabulary-library-sm-2-revision--keyless-online-lookup)
   - [15-Mode Practice Center & CEFR Examinations](#15-mode-practice-center--cefr-examinations)
-  - [Document Lab (Offline NLP Extraction & Q&A)](#document-lab-offline-nlp-extraction--qa)
-  - [Offline-First Mode, PWA & Android Export](#offline-first-mode-pwa--android-export)
-  - [Built-In Anti-Inspection & Security Layer](#built-in-anti-inspection--security-layer)
+  - [Document Lab (Web Worker & Server NLP Extraction & Q&A)](#document-lab-web-worker--server-nlp-extraction--qa)
+  - [Offline-First Storage, PWA & Android Install](#offline-first-storage-pwa--android-install)
+  - [Security Architecture & Hardening](#security-architecture--hardening)
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
 - [Running Locally](#running-locally)
@@ -27,19 +27,19 @@
 
 ## Project Overview
 
-LinguaMaster is a full-stack TypeScript and React learning platform designed to work reliably both **offline** (via bundled vocabulary packs, deterministic NLP, and IndexedDB persistence) and **online** (via keyless public linguistic APIs and cloud neural TTS audio streaming)—without requiring users to configure any paid API keys.
+LinguaMaster is a full-stack TypeScript and React language learning platform built to operate smoothly **offline** (via 60 level-sliced CEFR packs + 2,300-word packs per language, in-browser Web Worker document parsing, and IndexedDB v3 storage) and **online** (via keyless community linguistic APIs and server-proxied neural TTS streaming)—without requiring paid user API keys.
 
-Users start with a 6-step onboarding flow (`OnboardingWizard`) to select their active target language, explanation preference (English or bilingual English + RTL Urdu), and starting goal, then work inside a focused workspace tailored strictly to their selected language.
+Learners begin with a 6-step onboarding flow (`OnboardingWizard`) to select their active target language, explanation preference (English or bilingual English + RTL Urdu), and starting level, then study inside a single-language workspace (`AcademyContexts` + modular lazy-loaded views) with responsive desktop and `< 768px` mobile navigation.
 
 ---
 
 ## Supported Languages (15 A1–B2 Tracks)
 
-Every language is equipped with an isolated **2,300-word CEFR A1–B2 vocabulary pack** (34,500 offline words total), writing-system drills, a 13+ topic grammar curriculum, survival phrasebooks, smart word connections, and A1–B2 certification exams:
+Each language includes an isolated **2,300-word CEFR A1–B2 vocabulary pack** (34,500 offline words total, plus 60 granular level packs across `A1`–`B2`), writing-system drills, 13+ structured grammar topics, survival phrasebooks, smart word connections, and A1–B2 certification exams:
 
 | Language | Native Name | Code | Script / Direction | Offline Vocabulary | Levels |
 | :--- | :--- | :--- | :--- | :---: | :---: |
-| German | Deutsch | `de` | Latin (LTR) | 2,300 words | A1–B2 |
+| German | Deutsch | `de` | Latin (LTR) + `der/die/das` | 2,300 words | A1–B2 |
 | French | Français | `fr` | Latin + diacritics (LTR) | 2,300 words | A1–B2 |
 | Arabic | العربية | `ar` | Arabic abjad (RTL) | 2,300 words | A1–B2 |
 | Spanish | Español | `es` | Latin + ñ / accents (LTR) | 2,300 words | A1–B2 |
@@ -61,58 +61,54 @@ Every language is equipped with an isolated **2,300-word CEFR A1–B2 vocabulary
 
 ### Multi-Language Curriculum & Guided Workspace
 
-- **Single-Language Home Dashboard**: Displays progress, daily study streaks, today's guided study checklist, and bookmarks strictly scoped to the active language (`src/components/DashboardView.tsx`).
-- **Interactive Writing Systems & Arabic Harakat Lab**: Letter tiles, contextual Arabic forms (isolated, initial, medial, final), an interactive **Harakat & Tashkeel Syllable Builder**, and an interactive **Alphabet Recognition Test**.
-- **Full Grammar Academy**: 13+ structured A1–B2 grammar topics per language with clear explanations, bilingual Urdu support, and interactive examples.
-- **Everyday Survival Phrasebook**: Categorized real-world phrases with pronunciation guides, contextual tips, and 1-click addition to spaced-repetition decks.
-- **Listening, Speaking, Reading & Writing Labs**: Controlled playback speed, Web Speech API recognition checks, word-glossed reading passages, and guided writing tasks.
-- **Smart Connections**: Cross-word insights across 10 relationship types (cognates, false friends, word families & roots, affixes, compounds, synonyms/antonyms, loanwords, and commonly confused pairs).
-- **Productivity Utilities**: Built-in 15-minute Focus Study Timer, `Ctrl+K` / `Cmd+K` **Quick Jump** modal for rapid navigation/language switching, and Light/Dark mode.
+- **Single-Language Home Dashboard**: Displays progress, daily study streaks, today's guided checklist, due SM-2 queue metrics, and bookmarks scoped strictly to the active language (`src/components/DashboardView.tsx`).
+- **Interactive Writing Systems & Arabic Harakat Lab**: Letter tiles with zero-CLS static audio controls, contextual Arabic forms (isolated, initial, medial, final), an interactive **Harakat & Tashkeel Syllable Builder**, and an **Alphabet Recognition Test**.
+- **Full Grammar Academy**: 13+ A1–B2 grammar topics per language with English / RTL Urdu (`dir="rtl"`, `lang="ur"`) / Side-by-Side display toggles, Common Mistakes warnings, and interactive mini-quizzes.
+- **Everyday Survival Phrasebook**: Categorized real-world phrases with pronunciation guides, cultural context tips, and 1-click promotion into SM-2 decks.
+- **Listening, Speaking, Reading & Writing Labs**: Supports `0.65x`, `0.7x`, `0.85x`, and `1.0x` playback speeds, **Loop Repeat-After-Me** mode, Web Speech API recognition with phonetic self-comparison fallback, word-glossed reading passages, and guided writing exercises.
+- **Smart Connections**: Word relationships across cognates, false friends, word families, roots, affixes, compounds, synonyms/antonyms, loanwords, and commonly confused pairs.
+- **Productivity & Mobile-First UX**: Built-in 15-minute Focus Timer, `Ctrl+K` / `Cmd+K` focus-trapped **Quick Jump** modal, Light/Dark mode, responsive `< 768px` bottom navigation bar, and `>= 44px` touch targets.
 
 ### 3-Tier Arabic & Multilingual Text-to-Speech Fallback Engine
 
-Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`, audio playback eliminates broken OS fallback voices and mispronounced isolated Arabic letters:
+Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`:
 
-1. **Tier 1 — Human Dictionary Audio**: Plays verified Wiktionary / Free Dictionary recordings (`audioUrl`) first when available.
-2. **Tier 2 — Filtered Neural System Voices**: Selects recognized neural/vendor `speechSynthesis` voices (`Google`, `Microsoft Natural/Online`, `Apple/Siri`, `Tarik`, `Maged`, `Laila`, `Salma`, `Hamed`, `Zariyah`, etc.) while explicitly filtering out robotic/generic fallback synthesizers (`eSpeak`, `festival`, `mbrola`, `pico`, `flite`).
-3. **Tier 3 — Keyless Cloud Web TTS Stream (`/api/tts`)**: Automatically streams MP3 pronunciation audio via Express when no high-quality neural Arabic voice is detected on desktop or mobile browsers, with an in-memory LRU cache (`300` entries, 1-hour TTL) and graceful offline `speechSynthesis` fallback.
-4. **Arabic Phonetic & Harakat Normalization (`normalizeArabicTtsText`)**: Maps isolated Arabic letters and traditional hamza-ending names (`ب` / `بَاء` → `بَا`, `ت` / `تَاء` → `تَا`, `ث` / `ثَاء` → `ثَا`, `ح` / `حَاء` → `حَا`) and strips unintended trailing tanween (`ً ٌ ٍ`) on standalone cards (while preserving tanween when explicitly demonstrating tanween grammar).
+1. **Tier 1 — Human Dictionary Audio**: Plays verified `https:` Wiktionary / Free Dictionary recordings (`audioUrl`) first when available (with unsafe URI schemes blocked).
+2. **Tier 2 — Filtered Neural System Voices**: Selects high-quality neural/vendor `speechSynthesis` voices while filtering out generic/robotic synthesizers (`eSpeak`, `festival`, `mbrola`, `pico`, `flite`).
+3. **Tier 3 — Keyless Cloud Web TTS Stream (`/api/tts`)**: Streams MP3 pronunciation audio through Express when no high-quality Arabic neural voice is present locally, backed by an in-memory bounded cache (`300` entries, 1-hour TTL) and clean offline fallback.
+4. **Arabic Phonetic & Harakat Normalization (`normalizeArabicTtsText`)**: Maps isolated Arabic letters and traditional hamza-ending names (`ب` / `بَاء` -> `بَا`, `ت` / `تَاء` -> `تَا`, `ث` / `ثَاء` -> `ثَا`, `ح` / `حَاء` -> `حَا`) and strips unintended trailing tanween (`ً ٌ ٍ`) on standalone cards while preserving explicit tanween grammar drills.
 
 ### Vocabulary Library, SM-2 Revision & Keyless Online Lookup
 
-- **Offline Vocabulary Browser (`src/components/VocabularyAndRevisionView.tsx`)**: Filter all 2,300 words per language by CEFR level (`A1`–`B2`), topic, bookmarks, difficult words, or custom collections, and export word lists to **CSV**.
-- **SM-2 Spaced Repetition (`src/utils/sm2.ts`)**: Schedules flashcards (`1`–`5` quality ratings), tracks review history, and surfaces due cards daily.
-- **Flashcards & Keyless Online Dictionary (`server/vocab/OnlineVocabService.ts`)**: Interactive shuffleable flashcards plus live word definitions, sentence translations, and country cultural context powered by **Free Dictionary API**, **MyMemory Translated API**, **Wiktionary REST API**, and **REST Countries API**—with zero API keys required.
+- **Level-Sliced Packs & Virtualized Library**: Fetches only the active CEFR level (`/data/packs/{lang}/{level}.json`) first, hydrates full 2,300-word packs on idle, renders large lists smoothly with `useVirtualList`, shows German `der/die/das` gender badges, provides an A–Z index jump bar, custom collections, and **CSV** export.
+- **SM-2 Spaced Repetition (`src/utils/sm2.ts`)**: Computes UTC-midnight intervals (`1`–`5` quality ratings), surfaces **Overdue**, **Due Today**, and **Hard Cards** (`easeFactor < 2.0` or weak/lapsed items), and supports keyboard shortcuts (`Space` to reveal, `1`–`4` to rate).
+- **Keyless Online Dictionary & Translator (`server/vocab/OnlineVocabService.ts`)**: Integrates **Free Dictionary API**, **MyMemory Translated API**, **Wiktionary REST API**, and **REST Countries API** with schema validation (`zod`) and offline fallback—zero API keys required.
 
 ### 15-Mode Practice Center & CEFR Examinations
 
-- **Diagnostic Placement Test**: Automatically recommends and unlocks the learner's starting CEFR level (`A1`–`B2`).
-- **15 Interactive Study Modes & Speed Word Match**: Includes Vocab Drill, Flashcards, Listening/Audio drills, Sentence Formation, and the timed **Speed Word Match** game.
-- **CEFR Level Exams (`A1`, `A2`, `B1`, `B2`)**: Full certification assessments per language that record mistakes for targeted revision and unlock level badges upon passing.
+- **Diagnostic Placement Test**: Evaluates initial proficiency and sets the learner's active CEFR level (`A1`–`B2`).
+- **15 Interactive Study Modes & Speed Word Match**: Includes Vocab Drill, Flashcards, Listening/Audio drills, Sentence Order, Sentence Formation, Cloze, and the timed **Speed Word Match** challenge.
+- **CEFR Level Exams (`A1`, `A2`, `B1`, `B2`)**: Full assessments that log mistakes for targeted review and award level certifications upon passing.
 
-### Document Lab (Offline NLP Extraction & Q&A)
+### Document Lab (Web Worker & Server NLP Extraction & Q&A)
 
-- Upload `.pdf`, `.docx`, `.xlsx`, or `.pptx` files (up to **15 MB**) via `/api/documents/analyze`.
-- Validates uploads by extension, MIME allowlist, and binary magic-byte signatures (`%PDF-` / ZIP/CFB headers).
-- Extracts structured text, slide contents, and spreadsheet tables (`pdfjs-dist`, `mammoth`, `xlsx`, `jszip`), supports grounded Q&A with exact source references (`/api/documents/ask`), and saves extracted target vocabulary directly to SM-2 flashcard decks.
-- Runs **100% offline** using built-in deterministic Rule-Based NLP (`server/ai/AIService.ts`), with optional support for a local Open-Source AI server (`LOCAL_AI_URL` / `LOCAL_AI_MODEL` such as Ollama or vLLM).
+- Upload `.pdf`, `.docx`, `.xlsx`, or `.pptx` files up to **15 MB**.
+- **Off-Thread Extraction**: Runs primary parsing in an in-browser Web Worker (`src/workers/documentParser.worker.ts`) with progress stages and cancellation (`AbortController`), plus optional Express `node:worker_threads` analysis (`server/documents/extractor.ts`) with timeout/abort hard termination and concurrency limits.
+- **Multi-Format Parser Stack**: Uses `pdfjs-dist` (`isEvalSupported: false`), `exceljs` for spreadsheets, and `jszip` + XML extraction for `.docx` / `.pptx` (with OOXML macro/executable blocking, XXE `<!DOCTYPE`/`<!ENTITY` rejection, Zip-Slip checks, expansion ratio limits, and page/sheet/slide caps).
+- **Grounded Study Outputs**: Generates extractive summaries, keyword frequencies, bilingual flashcard suggestions (1-click add to SM-2), cloze exercises, and cited Q&A locally via deterministic Rule-Based NLP (`RuleBasedProvider`), with optional local open-source (`LOCAL_AI_URL`) or confirmed external (`PUBLIC_AI_URL`) model endpoints.
 
-### Offline-First Mode, PWA & Android Export
+### Offline-First Storage, PWA & Android Install
 
-- **IndexedDB Persistence (`src/utils/indexedDbStore.ts`)**: Saves learner profiles, SM-2 revision queues, streaks, mistake logs, and custom packs locally in the browser with quota warnings and full JSON backup/restore (protected by explicit restore confirmation).
-- **PWA Ready (`public/sw.js`, `public/manifest.webmanifest`)**: Installable on desktop and mobile devices for offline usage while cleanly bypassing `/api/*` routes for live network features.
-- **Android APK Wrapper & Kotlin Project Export**: Built-in ZIP generators inside Profile & Export and the Mobile Install modal (`jszip`) to download an Android APK wrapper project or native Kotlin curriculum export.
+- **IndexedDB v3 + `WriteQueueManager` (`src/utils/indexedDbStore.ts`)**: Uses 6 dedicated object stores (`user_profile`, `lesson_progress`, `sm2_cards`, `bookmarks_mistakes`, `cached_packs`, `meta_state`) with 300ms write coalescing, hydration overwrite protection, LRU pack quota management, `BroadcastChannel` multi-tab sync, and **SHA-256 checksummed** JSON backup export/import.
+- **PWA Offline Resilience (`public/sw.js`, `public/manifest.webmanifest`, `public/offline.html`)**: Cache-first static assets & level packs, network-only `/api/*` bypass, SPA navigation fallback to `/offline.html`, and Brotli/Gzip response compression in production.
+- **Mobile & Android App**: Direct PWA installation via `MobileInstallModal` and `ProfileAndExportView`, plus hosted APK status/download support (`/api/android-apk-status`, `/downloads/LinguaMaster.apk`) and Android/Kotlin project generators (`src/data/androidApkWrapper.ts`, `src/data/kotlinBlueprint.ts`).
 
-### Built-In Anti-Inspection & Security Layer
+### Security Architecture & Hardening
 
-- **Client-Side Anti-Inspection & Screen Lock (`src/App.tsx`)**:
-  - Disables the browser right-click `contextmenu` globally.
-  - Intercepts common inspection and source-viewing keyboard shortcuts (`F12`, `Ctrl+Shift+I` / `Cmd+Option+I`, `Ctrl+Shift+J` / `Cmd+Option+J`, `Ctrl+Shift+C` / `Cmd+Option+C`, `Ctrl+U` / `Cmd+Option+U`, `Ctrl+S` / `Cmd+S`) without interfering with normal text input, audio playback, buttons, or `Ctrl+K` Quick Jump.
-  - Runs a lightweight docked DevTools window-dimension monitor (`outerWidth - innerWidth > 160` or `outerHeight - innerHeight > 160` in top-level windows) via `resize` and a periodic check; when triggered, blurs the workspace and displays a full-screen lock overlay (`"Inspection & Developer Tools are disabled for this application"`) until DevTools are closed, with full `useEffect` listener/interval cleanup on unmount.
-- **Backend Security Hardening (`server.ts`)**:
-  - Enforces same-origin / `APP_URL` CORS validation on `/api/*` (no wildcard `*` CORS).
-  - Sets `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-DNS-Prefetch-Control: off`, and `Permissions-Policy: microphone=(self)`.
-  - Applies sliding-window IP rate limiting on `/api/documents/*` and `/api/vocab/lookup`, transient 2-hour in-memory document expiry, and production error masking.
+- **Signed Session & CSRF Protection (`server/security/sessionAuth.ts`, `server.ts`)**: Issues HMAC-SHA256 `HttpOnly` `lm_sid` and `lm_csrf` cookies with `POST /api/session` rotation, CSRF-protected `POST /api/session/revoke` blocklisting, constant-time token comparison, and per-document session ownership checks.
+- **HTTP & Input Hardening (`server.ts`, `server/security/sanitizer.ts`)**: Configures Helmet CSP (`script-src 'self'` in production, explicit `ALLOWED_FRAME_ANCESTORS` without wildcards), tightened `Permissions-Policy`, `Cache-Control: no-store, private` on session/document responses, trusted-origin CORS & `Referer` checks, strict `Content-Type` validation, and JSON prototype-pollution scrubbing (`__proto__`, `constructor`, `prototype`, max depth 20).
+- **SSRF & Environment Protection (`server/security/ssrfGuard.ts`, `server/security/envCheck.ts`)**: Pins outbound DNS resolution on single lookup, blocks loopback/RFC1918/CGNAT/metadata/`192.0.0.0/24`/`192.0.2.0/24`/`198.18.0.0/15`/`198.51.100.0/24`/`203.0.113.0/24`/IPv4-mapped hex IPv6 ranges, rejects redirects by default, enforces stream size caps, and provides `validateStrictSecurityConfig` for production secret/origin enforcement.
+- **Layered Rate Limiting & Redacted Audit Logs (`server/security/rateLimiter.ts`, `server/security/logger.ts`)**: Stacks independent IP, session, and global-expensive rate-limit buckets, ignores spoofed `X-Forwarded-For` unless `TRUSTED_PROXIES` is configured, and emits correlation-tagged `SECURITY_AUDIT` logs that redact Bearer tokens, JWTs, cookies, CSRF tokens, and extracted document text.
 
 ---
 
@@ -120,12 +116,12 @@ Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`, a
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Frontend** | React 19, TypeScript 5.8, Vite 8, Tailwind CSS v4 (`@tailwindcss/vite`), Lucide React, Motion |
-| **Backend** | Node.js, Express 4, `tsx`, Multer (memory upload), `dotenv` |
-| **Document Parsing** | `pdfjs-dist`, `mammoth` (DOCX), `xlsx` (Excel), `jszip` (PPTX & export bundles) |
-| **Client Storage & PWA** | Browser IndexedDB, Service Worker (`sw.js`), Web App Manifest |
-| **Keyless Web APIs** | Free Dictionary API, MyMemory Translated API, Wiktionary REST API, REST Countries API, Web TTS Fallback |
-| **Testing & QA** | Vitest 3, React Testing Library, `jsdom`, Supertest, `@testing-library/jest-dom` |
+| **Frontend** | React 19, TypeScript 5.8, Vite 8, Tailwind CSS v4 (`@tailwindcss/vite`), Lucide React |
+| **Backend** | Node.js 22+, Express 4, Helmet 8, Multer 2, Zod 4, `tsx`, `dotenv` |
+| **Document Parsing** | `pdfjs-dist`, `exceljs`, `jszip` (in-browser Web Worker & Node `worker_threads`) |
+| **Client Storage & PWA** | IndexedDB v3 (`WriteQueueManager`, `BroadcastChannel`), Service Worker (`public/sw.js`), Web App Manifest |
+| **Keyless Web APIs** | Free Dictionary API, MyMemory Translated API, Wiktionary REST API, REST Countries API, Web TTS Proxy |
+| **Testing, Audit & CI** | Vitest 4, React Testing Library, `jsdom`, Supertest, `@testing-library/jest-dom`, Bun Audit, GitHub Actions |
 
 ---
 
@@ -133,26 +129,35 @@ Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`, a
 
 ```text
 .
+├── .github/
+│   ├── workflows/ci.yml          # Least-privilege CI: typecheck, lint, test, bun audit, build, gitleaks
+│   └── dependabot.yml            # Weekly npm & GitHub Actions dependency updates
 ├── public/
+│   ├── data/packs/               # 60 level-sliced JSON packs (15 languages × A1..B2)
+│   ├── vocab/                    # Full 2,300-word offline JSON pack per language
 │   ├── manifest.webmanifest      # PWA install metadata
-│   ├── sw.js                     # Offline service worker (app shell + vocab packs)
-│   └── vocab/                    # Pre-built 2,300-word JSON packs per language
+│   ├── offline.html              # Offline SPA navigation fallback page
+│   └── sw.js                     # Offline service worker (app shell + vocab packs, /api bypass)
 ├── scripts/
 │   └── generate_vocab_packs.py   # Offline curriculum vocabulary generator
 ├── server/
-│   ├── ai/                       # Rule-based NLP + optional local Ollama/vLLM provider
-│   ├── documents/                # PDF, DOCX, XLSX, PPTX text & table extractors
-│   ├── tts/                      # Keyless Web TTS proxy + LRU audio cache
+│   ├── ai/                       # Rule-based NLP + optional Local/Public AI providers & Zod validator
+│   ├── documents/                # worker_threads PDF, DOCX, XLSX, PPTX extractors + XML/macro/bomb guards
+│   ├── security/                 # Session auth, rate limiter, SSRF guard, sanitizer, env validator, logger
+│   ├── tts/                      # Keyless Web TTS proxy + bounded audio cache
 │   └── vocab/                    # Keyless public dictionary, translation & country APIs
 ├── src/
 │   ├── components/               # Dashboard, LearnWorkspace, PracticeCenter, Vocab, DocumentLab, Footer, ErrorBoundary
 │   ├── constants/                # App version metadata (4.0.1)
-│   ├── data/                     # Language catalog, alphabets, grammar, phrasebooks, smart connections, vocab loader
+│   ├── contexts/                 # Modular theme, language, and toast state contexts
+│   ├── data/                     # Lazy curriculum loaders, language catalog, alphabets, phrasebooks, APK/Kotlin exports
 │   ├── types/                    # Shared TypeScript interfaces (CEFR, SM-2, LanguageId, etc.)
-│   ├── utils/                    # Speech/TTS engine, SM-2 scheduler, IndexedDB store, PWA & export helpers
-│   └── App.tsx                   # Root layout, navigation, state hydration & anti-inspection security layer
-├── tests/                        # Vitest unit, UI component, backend API & curriculum integrity suites
-├── server.ts                     # Express API + Vite dev middleware / production static server
+│   ├── utils/                    # Speech/TTS engine, SM-2 scheduler, IndexedDB v3 store, virtual list, PWA helpers
+│   ├── workers/                  # In-browser Document Lab Web Worker
+│   └── App.tsx                   # Root layout, lazy routes, navigation & hydration
+├── tests/                        # Vitest unit, UI, curriculum, backend, PWA, and security V7/V8 suites
+├── server.ts                     # Express API, compression, security middleware & Vite middleware
+├── vite.config.ts
 ├── package.json
 └── .env.example
 ```
@@ -163,20 +168,18 @@ Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`, a
 
 ### Prerequisites
 
-- **Node.js** `20.x` or newer (LTS recommended)
-- **npm** (bundled with Node.js)
+- **Node.js** `20.x` or `22.x` LTS (Node 22 recommended)
+- **npm** (or **Bun**)
 
-### 1. Clone & Install Dependencies
+### 1. Install Dependencies
 
 ```bash
-git clone <repository-url>
-cd linguamaster-academy
 npm install
 ```
 
 ### 2. Configure Environment (Optional)
 
-LinguaMaster runs out of the box with **no API keys required**. If you want to customize the allowed origin or connect an optional local LLM (such as Ollama or vLLM) for Document Lab Q&A:
+LinguaMaster works out of the box with **no API keys required**. To configure optional server settings (such as production secrets, trusted reverse proxies, CORS origins, iframe ancestors, or local/public AI endpoints):
 
 ```bash
 cp .env.example .env
@@ -184,9 +187,15 @@ cp .env.example .env
 
 Available variables in `.env.example`:
 
-- `APP_URL` — Hosting URL used for CORS origin validation (defaults to `http://localhost:3000`).
-- `LOCAL_AI_URL` — Optional local OpenAI/Ollama-compatible endpoint URL.
-- `LOCAL_AI_MODEL` — Optional model identifier for `LOCAL_AI_URL`.
+- `PORT` — HTTP server port (defaults to `3000`).
+- `SESSION_SECRET` — HMAC secret for signing `lm_sid` cookies (`>= 32` chars recommended in production; ephemeral CSPRNG fallback in dev).
+- `CSRF_SECRET` — Optional distinct `>= 32`-character secret validated by `validateStrictSecurityConfig`.
+- `APP_URL` — Primary application URL allowed for CORS origin validation.
+- `ALLOWED_ORIGINS` — Comma-separated HTTPS origins permitted for `/api` CORS.
+- `ALLOWED_FRAME_ANCESTORS` — Comma-separated HTTPS origins permitted in CSP `frame-ancestors`.
+- `TRUSTED_PROXIES` — Express `trust proxy` configuration (defaults to `false`; set explicit hop count or subnet).
+- `LOCAL_AI_URL` / `LOCAL_AI_MODEL` / `ALLOW_LOCAL_AI_PRIVATE_NET` — Optional local OpenAI/Ollama-compatible endpoint settings.
+- `PUBLIC_AI_URL` / `PUBLIC_AI_MODEL` — Optional HTTPS keyless public AI endpoint (only called with explicit user confirmation).
 
 ### 3. Start the Development Server
 
@@ -209,11 +218,14 @@ NODE_ENV=production npm start
 
 ## Verification & Testing
 
-Run TypeScript type checking and the full Vitest suite (curriculum integrity, SM-2 algorithm, Document Lab extraction/API endpoints, TTS normalization/fallback, UI workspaces, and anti-inspection protections):
+Run strict TypeScript checks, linting, full Vitest test suites, dependency audit, and production build:
 
 ```bash
+npx tsc --noEmit --noUnusedLocals --noUnusedParameters
 npm run lint
 npm test
+bun audit --audit-level=moderate
+npm run build
 ```
 
 ---

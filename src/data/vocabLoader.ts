@@ -11,6 +11,7 @@ import {
   readCachedLanguagePack,
   writeCachedLanguagePack,
 } from '../utils/indexedDbStore';
+import { loadCoreVocabularyOnly } from './asyncCurriculumLoader';
 
 interface VocabPackFile {
   schemaVersion: number;
@@ -346,8 +347,7 @@ export function useLanguageVocabulary(
   useEffect(() => {
     if (syncCore !== null) return;
     let cancelled = false;
-    import('./asyncCurriculumLoader')
-      .then((m) => m.loadCoreVocabularyOnly(languageId, customPacks))
+    loadCoreVocabularyOnly(languageId, customPacks)
       .then((entries) => {
         if (!cancelled) setAsyncCoreEntries(entries);
       })
