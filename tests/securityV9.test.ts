@@ -46,19 +46,33 @@ describe('LinguaMaster V9 Security Hardening Verification Suite', () => {
     await new Promise<void>((resolve) => stalledServer.close(() => resolve()));
   });
 
-  it('1. activates strict startup validation in production while preserving zero-config dev', () => {
+  it('1. activates strict startup validation in production while preserving Cloud Run & dev zero-config startup', () => {
     // Development zero-config works without secrets
     const dev = validateStartupEnvironment({ NODE_ENV: 'development' });
     expect(dev.securityConfig.nodeEnv).toBe('development');
 
-    // Production refuses to start when SESSION_SECRET is missing or weak
+    // Managed Cloud Run / zero-config production starts cleanly with ephemeral 256-bit CSPRNG fallback & warning
+    const cloudRunProd = validateStartupEnvironment({
+      NODE_ENV: 'production',
+      PORT: '3000',
+      ALLOWED_ORIGINS: 'https://app.linguamaster.example',
+    });
+    expect(cloudRunProd.securityConfig.nodeEnv).toBe('production');
+    expect(cloudRunProd.report.port).toBe(3000);
+    expect(
+      cloudRunProd.report.warnings.some((w) => w.includes('ephemeral per-process CSPRNG secret'))
+    ).toBe(true);
+
+    // Explicit strict mode refuses to start when SESSION_SECRET is missing
     expect(() =>
       validateStartupEnvironment({
         NODE_ENV: 'production',
+        REQUIRE_SESSION_SECRET: 'true',
         ALLOWED_ORIGINS: 'https://app.linguamaster.example',
       })
     ).toThrow(/SECURITY_STARTUP_FATAL/i);
 
+    // Production ALWAYS refuses to start when a weak or short SESSION_SECRET is configured
     expect(() =>
       validateStartupEnvironment({
         NODE_ENV: 'production',

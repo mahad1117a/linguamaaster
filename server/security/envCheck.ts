@@ -30,10 +30,12 @@ export function validateStrictSecurityConfig(
 } {
   const nodeEnv = envSource.NODE_ENV || 'development';
   const isProd = nodeEnv === 'production';
+  const requirePersistentSecret =
+    envSource.REQUIRE_SESSION_SECRET === 'true' || envSource.STRICT_SECURITY_CONFIG === 'true';
 
   const rawSessionSecret = envSource.SESSION_SECRET?.trim() ?? '';
   if (!rawSessionSecret) {
-    if (isProd) {
+    if (isProd && requirePersistentSecret) {
       throw new Error('[SECURITY_STARTUP_FATAL] Missing required secret: SESSION_SECRET');
     }
   } else {
@@ -166,8 +168,9 @@ export function validateServerEnvironment(
 
 /**
  * Enforces strict production security validation (throwing [SECURITY_STARTUP_FATAL] on
- * missing/weak secrets or insecure production origins) while preserving zero-config
- * local development & preview startup when NODE_ENV !== 'production'.
+ * weak/short secrets, insecure production origins, or missing secrets when
+ * REQUIRE_SESSION_SECRET=true) while allowing managed zero-config Cloud Run startup
+ * via an ephemeral 256-bit CSPRNG secret when SESSION_SECRET is omitted.
  */
 export function validateStartupEnvironment(
   envSource: Record<string, string | undefined> = process.env

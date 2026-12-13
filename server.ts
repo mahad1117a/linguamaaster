@@ -1450,8 +1450,14 @@ async function startServer() {
   });
 }
 
-const isDirectRun =
-  typeof process.argv[1] === 'string' && path.resolve(process.argv[1]) === __filename;
+const isDirectRun = (() => {
+  if (typeof process.argv[1] !== 'string') return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+})();
 
 if (isDirectRun) {
   startServer().catch((err) => {

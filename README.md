@@ -188,7 +188,8 @@ cp .env.example .env
 Available variables in `.env.example`:
 
 - `PORT` — HTTP server port (defaults to `3000`).
-- `SESSION_SECRET` — HMAC secret for signing `lm_sid` cookies (`>= 32` chars recommended in production; ephemeral CSPRNG fallback in dev).
+- `SESSION_SECRET` — HMAC secret for signing `lm_sid` cookies (`>= 32` chars; ephemeral 256-bit CSPRNG fallback when unset unless `REQUIRE_SESSION_SECRET=true`).
+- `REQUIRE_SESSION_SECRET` — Set to `true` to require `SESSION_SECRET` at production startup rather than falling back to an ephemeral CSPRNG secret.
 - `CSRF_SECRET` — Optional distinct `>= 32`-character secret validated by `validateStrictSecurityConfig`.
 - `APP_URL` — Primary application URL allowed for CORS origin validation.
 - `ALLOWED_ORIGINS` — Comma-separated HTTPS origins permitted for `/api` CORS.
