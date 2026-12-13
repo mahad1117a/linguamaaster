@@ -314,6 +314,7 @@ export interface RevisionItem {
   weakCount: number;
   lastResponseMs: number;
   nextReviewAt: string;
+  nextReviewDate?: string;
   lastReviewedAt?: string;
 }
 
@@ -372,6 +373,7 @@ export interface CustomCurriculumPack {
 export interface AppBackupPayload {
   schemaVersion: number;
   exportedAt: string;
+  checksumSha256?: string;
   profile: UserProfile;
   revisions: RevisionItem[];
   revisionHistory?: RevisionHistoryEntry[];

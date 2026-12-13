@@ -15,13 +15,7 @@ import {
   Search,
   Shuffle,
 } from 'lucide-react';
-import {
-  getCurriculumCompleteness,
-  getDialoguesForLanguage,
-  getGrammarForLanguage,
-  getReadingForLanguage,
-  getSmartConnectionsForLanguage,
-} from '../data/curriculumIndex';
+import { useLanguageCurriculum } from '../data/asyncCurriculumLoader';
 import { getLanguageMeta } from '../data/languages';
 import { useLanguageVocabulary } from '../data/vocabLoader';
 import type {
@@ -32,7 +26,7 @@ import type {
   UserProfile,
 } from '../types/academy';
 import { getLastNLocalDateKeys, getLocalDateKey } from '../utils/dateUtils';
-import { isDueForReview } from '../utils/sm2';
+import { isDueForReview, isHardCard } from '../utils/sm2';
 import {
   calculateStudyStreak,
   computeTodayChecklist,
@@ -77,17 +71,39 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const activeLang = getLanguageMeta(profile.activeLanguageId);
   const langProgress = profile.progressByLanguage[profile.activeLanguageId];
-  const { vocabulary: vocabList } = useLanguageVocabulary(profile.activeLanguageId, customPacks);
-  const grammarList = getGrammarForLanguage(profile.activeLanguageId);
-  const connectionsList = getSmartConnectionsForLanguage(profile.activeLanguageId);
-  const readingList = getReadingForLanguage(profile.activeLanguageId);
-  const dialogueList = getDialoguesForLanguage(profile.activeLanguageId);
-  const activeCompleteness = getCurriculumCompleteness(activeLang.id);
+  const { curriculum } = useLanguageCurriculum(profile.activeLanguageId);
 
-  const dueRevisions = revisions.filter(
-    (r) => r.languageId === profile.activeLanguageId && isDueForReview(r)
+  const grammarList = curriculum?.grammar ?? [];
+  const connectionsList = curriculum?.connections ?? [];
+  const readingList = curriculum?.reading ?? [];
+  const dialogueList = curriculum?.dialogues ?? [];
+  const alphabetCount = curriculum?.alphabet.length ?? 0;
+
+  const levelProgressPct = useMemo(() => {
+    const grammarDone = langProgress.completedGrammar.length;
+    const totalG = Math.max(grammarList.length, 13);
+    return Math.min(100, Math.round((grammarDone / totalG) * 100));
+  }, [langProgress.completedGrammar.length, grammarList.length]);
+
+  const { vocabulary: vocabList } = useLanguageVocabulary(
+    profile.activeLanguageId,
+    customPacks,
+    langProgress.currentLevel,
+    levelProgressPct
   );
-  const langMistakes = mistakes.filter((m) => m.languageId === profile.activeLanguageId);
+
+  const dueRevisions = useMemo(
+    () => revisions.filter((r) => r.languageId === profile.activeLanguageId && isDueForReview(r)),
+    [revisions, profile.activeLanguageId]
+  );
+  const hardCardsCount = useMemo(
+    () => revisions.filter((r) => r.languageId === profile.activeLanguageId && isHardCard(r)).length,
+    [revisions, profile.activeLanguageId]
+  );
+  const langMistakes = useMemo(
+    () => mistakes.filter((m) => m.languageId === profile.activeLanguageId),
+    [mistakes, profile.activeLanguageId]
+  );
 
   const todayStr = getLocalDateKey();
   const todayStat = dailyStats.find((d) => d.date === todayStr);
@@ -108,6 +124,56 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       totalExercisesDone +
       totalWordsReviewed
   );
+
+  const wordsMasteredCount = useMemo(() => {
+    const masteredRevs = revisions.filter(
+      (r) => r.languageId === activeLang.id && r.repetitions > 0
+    ).length;
+    const learnedIds = (profile.learnedWordIds ?? []).filter((id) =>
+      id.startsWith(`${activeLang.id}-`)
+    ).length;
+    return Math.max(masteredRevs, learnedIds);
+  }, [revisions, activeLang.id, profile.learnedWordIds]);
+
+  const weakestSkillLabel = useMemo(() => {
+    if (langMistakes.length > 0) return langMistakes[0].source;
+    if (hardCardsCount > 0) return `Recall (${hardCardsCount} hard)`;
+    if (langProgress.completedGrammar.length === 0) return 'Grammar Foundation';
+    return 'All balanced';
+  }, [langMistakes, hardCardsCount, langProgress.completedGrammar.length]);
+
+  const recentActivity = useMemo(() => {
+    const items: { id: string; title: string; detail: string; tab: 'learn' | 'vocabulary' | 'practice'; sub?: string }[] = [];
+    if (profile.lastLesson) {
+      items.push({
+        id: 'last-lesson',
+        title: profile.lastLesson.title ?? 'Last Active Session',
+        detail: `${activeLang.englishName} · ${profile.lastLesson.tab}`,
+        tab: profile.lastLesson.tab === 'documents' ? 'learn' : profile.lastLesson.tab,
+        sub: profile.lastLesson.subTab,
+      });
+    }
+    for (const gId of langProgress.completedGrammar.slice(-2).reverse()) {
+      const topic = grammarList.find((g) => g.id === gId);
+      items.push({
+        id: `act-g-${gId}`,
+        title: topic ? topic.title : `Grammar Module (${gId})`,
+        detail: 'Completed Grammar Lesson',
+        tab: 'learn',
+        sub: 'grammar',
+      });
+    }
+    if (items.length < 3) {
+      items.push({
+        id: 'act-alpha',
+        title: `${activeLang.englishName} Alphabet & Phonetics`,
+        detail: 'Foundation Sound Lab',
+        tab: 'learn',
+        sub: 'alphabet',
+      });
+    }
+    return items.slice(0, 3);
+  }, [profile.lastLesson, activeLang.englishName, langProgress.completedGrammar, grammarList]);
 
   const last7Days = getLastNLocalDateKeys(7).map(({ key, label }) => {
     const found = dailyStats.find((s) => s.date === key);
@@ -193,20 +259,83 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [globalQuery, vocabList, grammarList, connectionsList, readingList, dialogueList, onNavigate]);
 
   const isUrdu = profile.explanationLang === 'ur';
+  const scopeLabel =
+    activeLang.curriculumScope === 'deep-a1-b2' ? 'Full A1–B2 Track' : 'Starter Foundation Track';
+  const displayVocabTotal = Math.max(vocabList.length, activeLang.vocabPackCount ?? 0);
+  const ringRadius = 18;
+  const ringCirc = 2 * Math.PI * ringRadius;
+  const ringOffset = ringCirc * (1 - goalPct / 100);
 
   return (
-    <div className="space-y-8">
-      {/* Global Academy Search & Backup Reminder */}
-      <section className="space-y-3">
+    <div className="space-y-6 sm:space-y-8">
+      {/* V8 Top Summary Strip */}
+      <section
+        aria-label="Active study summary"
+        className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl px-4 py-3"
+      >
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => onNavigate('profile')}
+            className="min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white transition-colors"
+          >
+            <CountryFlag languageId={activeLang.id} className="w-6 h-4 rounded shrink-0" />
+            <span>
+              {activeLang.englishName} ({activeLang.nativeName})
+            </span>
+          </button>
+          <span className="px-2.5 py-1 rounded-lg bg-[#0F294A]/10 dark:bg-teal-950/60 text-[#0F294A] dark:text-teal-300 text-xs font-semibold">
+            CEFR {langProgress.currentLevel}
+          </span>
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-semibold tabular-nums">
+            <Flame className="w-3.5 h-3.5 shrink-0" />
+            {streakDays}d streak
+          </span>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <div className="text-end text-xs">
+            <div className="font-semibold text-slate-900 dark:text-white tabular-nums">
+              {minutesToday} / {profile.dailyGoalMinutes} min
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">Daily Goal</div>
+          </div>
+          <svg width="44" height="44" viewBox="0 0 44 44" aria-label={`Daily goal ${goalPct}%`} className="shrink-0 -rotate-90">
+            <circle
+              cx="22"
+              cy="22"
+              r={ringRadius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="4"
+              className="text-slate-200 dark:text-slate-800"
+            />
+            <circle
+              cx="22"
+              cy="22"
+              r={ringRadius}
+              fill="none"
+              stroke="#0D9488"
+              strokeWidth="4"
+              strokeLinecap="round"
+              strokeDasharray={ringCirc}
+              strokeDashoffset={ringOffset}
+            />
+          </svg>
+        </div>
+      </section>
+
+      {/* Global Academy Search */}
+      <section className="space-y-3" aria-label="Academy search">
         <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <Search className="w-4 h-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={globalQuery}
             onChange={(e) => setGlobalQuery(e.target.value)}
             placeholder={`Search ${activeLang.englishName} words, grammar topics, connections, dialogues, or reading...`}
             aria-label="Global academy search"
-            className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D9488]"
+            className="w-full min-h-[44px] ps-10 pe-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] text-sm focus:outline-none focus:ring-2 focus:ring-[#0D9488]"
           />
           {searchHits.length > 0 && (
             <div className="mt-2 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm divide-y divide-slate-100 dark:divide-slate-800">
@@ -218,11 +347,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     setGlobalQuery('');
                     hit.action();
                   }}
-                  className="w-full px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-900 flex items-center justify-between gap-3 text-sm"
+                  className="w-full min-h-[44px] px-4 py-2.5 text-start hover:bg-slate-50 dark:hover:bg-slate-900 flex items-center justify-between gap-3 text-sm"
                 >
                   <div>
                     <span className="font-semibold text-slate-900 dark:text-white">{hit.title}</span>
-                    <span className="ml-2 text-xs text-slate-500">{hit.subtitle}</span>
+                    <span className="ms-2 text-xs text-slate-500">{hit.subtitle}</span>
                   </div>
                   <span className="text-[11px] font-medium text-[#0D9488] shrink-0">{hit.kind}</span>
                 </button>
@@ -232,10 +361,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </section>
 
-      {/* Hero / Focal Anchor */}
-      <section className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-[#0F294A] via-[#13426B] to-[#0D9488] text-white p-6 sm:p-8 shadow-sm">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch relative z-10">
-          <div className="lg:col-span-7 flex flex-col justify-between space-y-6">
+      {/* Hero / Primary Action Card */}
+      <section className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-[#0F294A] via-[#13426B] to-[#0D9488] text-white p-5 sm:p-8 shadow-sm">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8 items-stretch relative z-10">
+          <div className="lg:col-span-7 flex flex-col justify-between space-y-5">
             <div>
               <div className="text-xs font-medium text-teal-100/90 flex flex-wrap items-center gap-2">
                 <span className="font-semibold text-white">
@@ -244,10 +373,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span aria-hidden="true">·</span>
                 <span>CEFR {langProgress.currentLevel}</span>
                 <span aria-hidden="true">·</span>
-                <span>{activeCompleteness.scopeLabel}</span>
+                <span>{scopeLabel}</span>
                 <span aria-hidden="true">·</span>
                 <span className="tabular-nums">
-                  {vocabList.length.toLocaleString()} words ready
+                  {displayVocabTotal.toLocaleString()} words ready
                 </span>
               </div>
               <h1 className="mt-2.5 text-2xl sm:text-3xl font-bold text-white tracking-tight text-balance">
@@ -260,6 +389,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <p
                   className="mt-2.5 text-sm text-teal-50/95 font-urdu bg-white/10 rounded-xl px-3.5 py-2 border border-white/15"
                   dir="rtl"
+                  lang="ur"
                 >
                   {activeLang.descriptionUr}
                 </p>
@@ -267,31 +397,40 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {profile.lastLesson ? (
+              {dueRevisions.length > 0 && !profile.lastLesson ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('vocabulary', 'revision')}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-sm"
+                >
+                  Continue Learning · {dueRevisions.length} Due Cards
+                  <ArrowRight className="w-4 h-4 rtl:rotate-180" />
+                </button>
+              ) : profile.lastLesson ? (
                 <button
                   type="button"
                   onClick={() =>
                     onNavigate(profile.lastLesson!.tab, profile.lastLesson!.subTab)
                   }
-                  className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-sm"
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-sm"
                 >
                   Resume: {profile.lastLesson.title ?? 'Last Lesson'}
-                  <ArrowRight className="w-4 h-4" />
+                  <ArrowRight className="w-4 h-4 rtl:rotate-180" />
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => onNavigate('learn', 'alphabet')}
-                  className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-sm"
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-sm"
                 >
                   Continue Learning
-                  <ArrowRight className="w-4 h-4" />
+                  <ArrowRight className="w-4 h-4 rtl:rotate-180" />
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => onNavigate('vocabulary', 'revision')}
-                className="px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
                 <RefreshCw className="w-4 h-4 text-teal-200" />
                 Today&apos;s Revision ({dueRevisions.length})
@@ -299,7 +438,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate('vocabulary', undefined, '__online__')}
-                className="px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
                 <Globe className="w-4 h-4 text-sky-200" />
                 Online Lookup (Free)
@@ -307,7 +446,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate('practice', 'vocab-drill')}
-                className="px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
                 <Mic className="w-4 h-4 text-amber-200" />
                 2,300-Word Quiz
@@ -315,7 +454,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate('documents')}
-                className="px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
                 <FileText className="w-4 h-4 text-indigo-200" />
                 Document Lab
@@ -378,111 +517,139 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </section>
 
-      {/* 4-column Progress Metrics Strip */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Focused 4-Column Metrics Grid (2x2 mobile, 4x1 desktop) */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4" aria-label="Key learning metrics">
         <button
           type="button"
-          onClick={() => onNavigate('vocabulary')}
-          className="text-left bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-teal-500 rounded-xl p-5 hover:border-teal-400 transition-colors"
+          onClick={() => onNavigate('vocabulary', 'revision')}
+          className="min-h-[44px] text-start bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-teal-500 rounded-xl p-4 sm:p-5 hover:border-teal-400 transition-colors"
         >
-          <div className="text-xs font-medium text-teal-700 dark:text-teal-400">Vocabulary Library</div>
+          <div className="text-xs font-medium text-teal-700 dark:text-teal-400">Due Revision Cards</div>
           <div className="mt-1 text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
-            {vocabList.length.toLocaleString()}
+            {dueRevisions.length}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {revisions.filter((r) => r.languageId === activeLang.id && r.repetitions > 0).length} in SM-2 review
+            {displayVocabTotal.toLocaleString()} words in library
           </div>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('learn', 'grammar')}
-          className="text-left bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-indigo-500 rounded-xl p-5 hover:border-indigo-400 transition-colors"
+          className="min-h-[44px] text-start bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-indigo-500 rounded-xl p-4 sm:p-5 hover:border-indigo-400 transition-colors"
         >
-          <div className="text-xs font-medium text-indigo-700 dark:text-indigo-400">Grammar Academy</div>
+          <div className="text-xs font-medium text-indigo-700 dark:text-indigo-400">Words Mastered &amp; Grammar</div>
           <div className="mt-1 text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
-            {langProgress.completedGrammar.length} / {grammarList.length}
+            {wordsMasteredCount}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Topics completed
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {langProgress.completedGrammar.length} / {grammarList.length || 13} grammar topics
           </div>
         </button>
 
         <button
           type="button"
           onClick={() => onNavigate('practice')}
-          className="text-left bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-amber-500 rounded-xl p-5 hover:border-amber-400 transition-colors"
+          className="min-h-[44px] text-start bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-amber-500 rounded-xl p-4 sm:p-5 hover:border-amber-400 transition-colors"
         >
-          <div className="text-xs font-medium text-amber-700 dark:text-amber-400">CEFR Examinations</div>
+          <div className="text-xs font-medium text-amber-700 dark:text-amber-400">Today&apos;s Study &amp; Exams</div>
           <div className="mt-1 text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
-            {langProgress.passedExams.length} / {activeLang.availableLevels.length}
+            {minutesToday} min
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Available: {activeLang.availableLevels.join(', ')}
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {langProgress.passedExams.length} / {activeLang.availableLevels.length} CEFR exams passed
           </div>
         </button>
 
         <button
           type="button"
-          onClick={() => onNavigate('vocabulary')}
-          className="text-left bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-rose-500 rounded-xl p-5 hover:border-rose-400 transition-colors"
+          onClick={() => onNavigate('vocabulary', 'revision')}
+          className="min-h-[44px] text-start bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-rose-500 rounded-xl p-4 sm:p-5 hover:border-rose-400 transition-colors"
         >
-          <div className="text-xs font-medium text-rose-700 dark:text-rose-400">Weak Words &amp; Mistakes</div>
+          <div className="text-xs font-medium text-rose-700 dark:text-rose-400">Weakest Skill &amp; Mistakes</div>
           <div className="mt-1 text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
             {langMistakes.length}
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Ready for targeted revision
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">
+            {weakestSkillLabel}
           </div>
         </button>
       </section>
 
-      {/* Today's 3-Step Guided Study Checklist */}
-      <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-              Today&apos;s Guided Study Checklist ({activeLang.englishName})
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {todayChecklist.filter((c) => c.done).length} of {todayChecklist.length} daily milestones completed · Tier: {masteryTier.title}
-            </p>
+      {/* Today's Guided Study Checklist & Recent Activity */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <section className="lg:col-span-8 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Today&apos;s Guided Study Checklist ({activeLang.englishName})
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {todayChecklist.filter((c) => c.done).length} of {todayChecklist.length} daily milestones completed · Tier: {masteryTier.title}
+              </p>
+            </div>
           </div>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {todayChecklist.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onNavigate(item.actionTab, item.actionSubTab)}
-              className={`p-4 rounded-xl border text-left transition-colors flex items-start gap-3 ${
-                item.done
-                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20'
-                  : 'border-slate-200 dark:border-slate-800 hover:border-[#0D9488]'
-              }`}
-            >
-              {item.done ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-              ) : (
-                <Circle className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
-              )}
-              <div className="min-w-0 space-y-1">
-                <div className="text-xs font-semibold text-slate-900 dark:text-white">
-                  {item.label}
-                </div>
-                {isUrdu && (
-                  <div className="text-[11px] font-urdu text-slate-600 dark:text-slate-300" dir="rtl">
-                    {item.labelUr}
-                  </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {todayChecklist.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onNavigate(item.actionTab, item.actionSubTab)}
+                className={`min-h-[44px] p-4 rounded-xl border text-start transition-colors flex items-start gap-3 ${
+                  item.done
+                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20'
+                    : 'border-slate-200 dark:border-slate-800 hover:border-[#0D9488]'
+                }`}
+              >
+                {item.done ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <Circle className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
                 )}
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                  {item.detail}
+                <div className="min-w-0 space-y-1">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                    {item.label}
+                  </div>
+                  {isUrdu && (
+                    <div className="text-[11px] font-urdu text-slate-600 dark:text-slate-300" dir="rtl" lang="ur">
+                      {item.labelUr}
+                    </div>
+                  )}
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {item.detail}
+                  </div>
                 </div>
-              </div>
-            </button>
-          ))}
-        </div>
-      </section>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className="lg:col-span-4 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+            Recent Activity
+          </h2>
+          <div className="space-y-2">
+            {recentActivity.map((act) => (
+              <button
+                key={act.id}
+                type="button"
+                onClick={() => onNavigate(act.tab, act.sub)}
+                className="w-full min-h-[44px] p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-[#0D9488] text-start transition-colors flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                    {act.title}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {act.detail}
+                  </div>
+                </div>
+                <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0 rtl:rotate-180" />
+              </button>
+            ))}
+          </div>
+        </section>
+      </div>
 
       {/* Quick Skill Launchers */}
       <section className="space-y-4">
@@ -549,13 +716,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               key={mod.title}
               type="button"
               onClick={mod.action}
-              className={`p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 ${mod.accent} text-left transition-colors flex flex-col justify-between gap-4`}
+              className={`min-h-[44px] p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 ${mod.accent} text-start transition-colors flex flex-col justify-between gap-4`}
             >
               <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${mod.iconBox}`}>
                 <mod.icon className="w-5 h-5" />
               </div>
               <div>
-                <div className="font-semibold text-slate-900 dark:text-white">{mod.title}</div>
+                <h3 className="font-semibold text-slate-900 dark:text-white">{mod.title}</h3>
                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                   {mod.desc}
                 </p>
@@ -577,7 +744,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {activeLang.writingSystemSummaryEn}
             </p>
             {isUrdu && (
-              <p className="text-xs font-urdu text-slate-600 dark:text-slate-300 mt-1" dir="rtl">
+              <p className="text-xs font-urdu text-slate-600 dark:text-slate-300 mt-1" dir="rtl" lang="ur">
                 {activeLang.writingSystemSummaryUr}
               </p>
             )}
@@ -585,7 +752,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <button
             type="button"
             onClick={() => onNavigate('profile')}
-            className="text-xs font-medium text-[#1D4ED8] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+            className="min-h-[44px] px-2 text-xs font-medium text-[#1D4ED8] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
           >
             Switch Language &amp; Offline Packs
           </button>
@@ -639,14 +806,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onNavigate('learn', 'grammar')}
-                    className="flex-1 py-1.5 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+                    className="flex-1 min-h-[44px] py-2 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
                   >
                     Grammar
                   </button>
                   <button
                     type="button"
                     onClick={() => onNavigate('practice', lvl)}
-                    className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#0F294A] hover:bg-[#173B69] text-white text-xs font-medium whitespace-nowrap"
+                    className="flex-1 min-h-[44px] py-2 px-2.5 rounded-lg bg-[#0F294A] hover:bg-[#173B69] text-white text-xs font-medium whitespace-nowrap"
                   >
                     {lvl} Exam
                   </button>
@@ -664,7 +831,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">
-              {activeCompleteness.alphabetCount} sounds · {activeCompleteness.vocabularyCount.toLocaleString()} words · {activeCompleteness.grammarCount} grammar topics
+              {alphabetCount > 0 ? `${alphabetCount} sounds · ` : ''}
+              {displayVocabTotal.toLocaleString()} words · {grammarList.length || 13} grammar topics
             </span>
           </div>
         </div>

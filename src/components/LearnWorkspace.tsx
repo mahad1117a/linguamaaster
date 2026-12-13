@@ -108,12 +108,24 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
     updateVoices();
     const synth =
       typeof window !== 'undefined' && 'speechSynthesis' in window ? window.speechSynthesis : null;
+    let fallbackTimer: number | undefined;
     if (synth) {
-      synth.onvoiceschanged = updateVoices;
+      if (typeof synth.addEventListener === 'function') {
+        synth.addEventListener('voiceschanged', updateVoices);
+      } else {
+        synth.onvoiceschanged = updateVoices;
+      }
+      // Safari sometimes resolves getVoices() slightly after mount without firing immediately
+      fallbackTimer = window.setTimeout(updateVoices, 350);
     }
     return () => {
-      if (synth && synth.onvoiceschanged === updateVoices) {
-        synth.onvoiceschanged = null;
+      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      if (synth) {
+        if (typeof synth.removeEventListener === 'function') {
+          synth.removeEventListener('voiceschanged', updateVoices);
+        } else if (synth.onvoiceschanged === updateVoices) {
+          synth.onvoiceschanged = null;
+        }
       }
       stopSpeaking();
     };
@@ -205,7 +217,14 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
   const grammarTopics = useMemo(() => getGrammarForLanguage(lang.id), [lang.id]);
   const [grammarIdx, setGrammarIdx] = useState(0);
   const [grammarAnswer, setGrammarAnswer] = useState<Record<string, string>>({});
+  const [grammarViewMode, setGrammarViewMode] = useState<'en' | 'ur' | 'side-by-side'>(() =>
+    profile.explanationLang === 'ur' ? 'side-by-side' : 'en'
+  );
   const activeGrammar: GrammarTopic | undefined = grammarTopics[grammarIdx] ?? grammarTopics[0];
+
+  useEffect(() => {
+    setGrammarViewMode(profile.explanationLang === 'ur' ? 'side-by-side' : 'en');
+  }, [profile.explanationLang]);
 
   useEffect(() => {
     setGrammarIdx(0);
@@ -360,8 +379,11 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
   const [micError, setMicError] = useState<string | null>(null);
   const [selfRating, setSelfRating] = useState<number | null>(null);
   const [recognizedText, setRecognizedText] = useState<string | null>(null);
+  const [sttFallbackGuide, setSttFallbackGuide] = useState<boolean>(false);
   const [playlistActive, setPlaylistActive] = useState(false);
   const [repeatLoopActive, setRepeatLoopActive] = useState(false);
+  const [loopSpeakingEnabled, setLoopSpeakingEnabled] = useState(false);
+  const loopSpeakingRef = useRef(false);
   const [audioDrillIdx, setAudioDrillIdx] = useState(0);
   const [audioDrillAnswer, setAudioDrillAnswer] = useState<string | null>(null);
 
@@ -465,14 +487,16 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
         setRecognizedText(transcript || '(No speech captured)');
       };
       rec.onerror = () => {
+        setSttFallbackGuide(true);
         setRecognizedText(
-          'Browser speech recognition could not complete (may require online service). Use recording playback above.'
+          'Browser speech recognition could not complete (may require online service). Switched to Listen & Self-Compare phonetic guide.'
         );
       };
       rec.start();
     } catch {
+      setSttFallbackGuide(true);
       setRecognizedText(
-        'Browser speech recognition could not start. Use recording playback above.'
+        'Browser speech recognition could not start. Use Listen & Self-Compare phonetic guide.'
       );
     }
   };
@@ -494,12 +518,33 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
     });
   };
 
-  const startRepeatAfterMe = () => {
+  const toggleRepeatLoop = () => {
     if (!activeSpeakingPhrase) return;
-    setRepeatLoopActive(true);
-    playAudio(activeSpeakingPhrase.text, true, () => {
+    if (loopSpeakingEnabled || repeatLoopActive) {
+      loopSpeakingRef.current = false;
+      setLoopSpeakingEnabled(false);
       setRepeatLoopActive(false);
-    });
+      stopSpeaking();
+      setIsSpeaking(false);
+      return;
+    }
+    loopSpeakingRef.current = true;
+    setLoopSpeakingEnabled(true);
+    setRepeatLoopActive(true);
+    const runLoop = () => {
+      if (!loopSpeakingRef.current) {
+        setRepeatLoopActive(false);
+        return;
+      }
+      playAudio(activeSpeakingPhrase.text, true, () => {
+        if (loopSpeakingRef.current) {
+          window.setTimeout(runLoop, 700);
+        } else {
+          setRepeatLoopActive(false);
+        }
+      });
+    };
+    runLoop();
   };
 
   const checkWriting = () => {
@@ -516,6 +561,10 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
 
   return (
     <div className="space-y-6">
+      <h1 className="sr-only">
+        {lang.englishName} Learning Workspace — Alphabet, Grammar, Reading, Writing, Speaking &amp; Phrasebook
+      </h1>
+
       {/* Sub-navigation & Audio Bar */}
       <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg">
@@ -532,7 +581,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setSubTab(tab.id)}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 subTab === tab.id
                   ? 'bg-white dark:bg-slate-800 text-[#0F294A] dark:text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -549,11 +598,13 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
             <select
               value={playbackRate}
               onChange={(e) => setPlaybackRate(Number(e.target.value))}
-              className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 tabular-nums"
+              className="min-h-[44px] md:min-h-[32px] px-2 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 tabular-nums"
             >
+              <option value={0.65}>0.65x (Careful)</option>
               <option value={0.7}>0.7x (Slow)</option>
               <option value={0.85}>0.85x</option>
               <option value={0.95}>0.95x (Natural)</option>
+              <option value={1.0}>1.0x (Standard)</option>
               <option value={1.15}>1.15x</option>
             </select>
           </label>
@@ -1174,30 +1225,82 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
 
           {activeGrammar && (
             <div className="lg:col-span-8 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-6">
-              <div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  CEFR {activeGrammar.cefrLevel} · Lesson {activeGrammar.order}
+              {/* 1. Header & 2. Bilingual Explanation Toggle */}
+              <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+                <div>
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-md bg-[#0D9488]/10 text-[#0D9488] text-xs font-semibold">
+                    CEFR {activeGrammar.cefrLevel} · Lesson {activeGrammar.order}
+                  </span>
+                  <h3 className="text-2xl font-semibold text-slate-900 dark:text-white mt-1.5">
+                    {activeGrammar.title}
+                  </h3>
+                  {grammarViewMode !== 'en' && (
+                    <div
+                      className="text-base text-slate-700 dark:text-slate-200 font-urdu mt-1"
+                      dir="rtl"
+                      lang="ur"
+                    >
+                      {activeGrammar.titleUr}
+                    </div>
+                  )}
                 </div>
-                <h3 className="text-2xl font-semibold text-slate-900 dark:text-white mt-1">
-                  {activeGrammar.title}
-                </h3>
-                {isUrdu && (
-                  <div className="text-base text-slate-700 dark:text-slate-200 font-urdu mt-1" dir="rtl">
-                    {activeGrammar.titleUr}
-                  </div>
-                )}
+
+                {/* Bilingual Explanation Toggle */}
+                <div
+                  role="group"
+                  aria-label="Grammar explanation language mode"
+                  className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg text-xs"
+                >
+                  {[
+                    { id: 'en' as const, label: 'English' },
+                    { id: 'ur' as const, label: 'اردو (RTL)' },
+                    { id: 'side-by-side' as const, label: 'Side-by-Side' },
+                  ].map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setGrammarViewMode(mode.id)}
+                      className={`min-h-[44px] md:min-h-[32px] px-2.5 py-1 rounded-md font-medium transition-colors ${
+                        grammarViewMode === mode.id
+                          ? 'bg-[#0F294A] text-white'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-sm">
-                <div className="font-semibold text-slate-900 dark:text-white">Rule &amp; Structure</div>
-                <p className="text-slate-700 dark:text-slate-300">{activeGrammar.explanationEn}</p>
-                {isUrdu && (
-                  <p className="text-slate-700 dark:text-slate-200 font-urdu" dir="rtl">
-                    {activeGrammar.explanationUr}
-                  </p>
-                )}
-                <div className="pt-2 font-mono text-xs text-[#0D9488]">
-                  Pattern: {activeGrammar.structurePattern}
+              {/* 3. Core Rule Box & Structure Formula */}
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-sm">
+                <div className="font-semibold text-slate-900 dark:text-white">
+                  Core Rule &amp; Structure Formula
+                </div>
+                <div
+                  className={
+                    grammarViewMode === 'side-by-side'
+                      ? 'grid grid-cols-1 md:grid-cols-2 gap-4'
+                      : 'space-y-2'
+                  }
+                >
+                  {grammarViewMode !== 'ur' && (
+                    <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                      {activeGrammar.explanationEn}
+                    </p>
+                  )}
+                  {grammarViewMode !== 'en' && (
+                    <p
+                      className="text-slate-700 dark:text-slate-200 font-urdu leading-relaxed"
+                      dir="rtl"
+                      lang="ur"
+                    >
+                      {activeGrammar.explanationUr}
+                    </p>
+                  )}
+                </div>
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 font-mono text-xs text-[#0D9488]">
+                  Formula / Pattern: {activeGrammar.structurePattern}
                 </div>
               </div>
 
@@ -1205,11 +1308,11 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 <div key={tbl.title} className="space-y-2">
                   <div className="text-sm font-semibold text-slate-900 dark:text-white">{tbl.title}</div>
                   <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-                    <table className="w-full text-left text-xs">
+                    <table className="w-full text-start text-xs">
                       <thead className="bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300">
                         <tr>
                           {tbl.headers.map((h) => (
-                            <th key={h} className="px-4 py-2.5 font-semibold">
+                            <th key={h} className="px-4 py-2.5 font-semibold text-start">
                               {h}
                             </th>
                           ))}
@@ -1231,38 +1334,72 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 </div>
               ))}
 
-              {/* Positive / Negative / Question Examples */}
+              {/* 4. Contextual Examples with Audio & Word-by-Word Tap */}
               <div className="space-y-3">
-                <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Positive, Negative &amp; Question Forms
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Contextual Examples (Positive, Negative &amp; Question Forms)
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    Tap any individual word to hear it clearly
+                  </span>
                 </div>
                 {activeGrammar.examples.map((ex, idx) => (
                   <div
                     key={idx}
-                    className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-sm"
+                    className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5 text-sm"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span>
-                        <strong className="text-emerald-700 dark:text-emerald-400">Positive:</strong>{' '}
-                        {ex.positive}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => playAudio(ex.positive)}
-                        className="text-xs text-[#0D9488] hover:underline"
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1" dir={lang.rtl ? 'rtl' : 'ltr'}>
+                        <strong className="text-emerald-700 dark:text-emerald-400 me-1">
+                          Positive:
+                        </strong>
+                        {ex.positive.split(/\s+/).map((tok, tIdx) => (
+                          <button
+                            key={tIdx}
+                            type="button"
+                            onClick={() => playAudio(tok)}
+                            className="px-1 py-0.5 rounded hover:bg-[#0D9488]/10 hover:text-[#0D9488] transition-colors"
+                            title={`Hear "${tok}"`}
+                          >
+                            {tok}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => playAudio(ex.positive)}
+                          className="min-h-[36px] px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-xs text-[#0D9488] hover:border-[#0D9488]"
+                        >
+                          Listen
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => playAudio(ex.positive, true)}
+                          className="min-h-[36px] px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300"
+                        >
+                          Slow (0.7x)
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <strong className="text-rose-700 dark:text-rose-400">Negative:</strong>{' '}
+                      <span dir={lang.rtl ? 'rtl' : 'ltr'}>{ex.negative}</span>
+                    </div>
+                    <div>
+                      <strong className="text-[#1D4ED8] dark:text-blue-400">Question:</strong>{' '}
+                      <span dir={lang.rtl ? 'rtl' : 'ltr'}>{ex.question}</span>
+                    </div>
+                    {grammarViewMode !== 'ur' && (
+                      <div className="text-xs text-slate-500 pt-1">{ex.translationEn}</div>
+                    )}
+                    {grammarViewMode !== 'en' && (
+                      <div
+                        className="text-xs text-slate-600 dark:text-slate-300 font-urdu"
+                        dir="rtl"
+                        lang="ur"
                       >
-                        Listen
-                      </button>
-                    </div>
-                    <div>
-                      <strong className="text-rose-700 dark:text-rose-400">Negative:</strong> {ex.negative}
-                    </div>
-                    <div>
-                      <strong className="text-[#1D4ED8] dark:text-blue-400">Question:</strong> {ex.question}
-                    </div>
-                    <div className="text-xs text-slate-500 pt-1">{ex.translationEn}</div>
-                    {isUrdu && (
-                      <div className="text-xs text-slate-600 dark:text-slate-300 font-urdu" dir="rtl">
                         {ex.translationUr}
                       </div>
                     )}
@@ -1270,28 +1407,48 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 ))}
               </div>
 
+              {/* 5. Exceptions & Common Mistakes Warning Callout */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800">
-                  <div className="font-semibold text-slate-900 dark:text-white">Exceptions</div>
-                  <p className="mt-1 text-slate-600 dark:text-slate-400">{activeGrammar.exceptionsEn}</p>
-                  {isUrdu && (
-                    <p className="mt-1 font-urdu text-slate-700 dark:text-slate-300" dir="rtl">
+                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
+                  <div className="font-semibold text-slate-900 dark:text-white">
+                    Exceptions &amp; Edge Cases
+                  </div>
+                  {grammarViewMode !== 'ur' && (
+                    <p className="mt-1 text-slate-600 dark:text-slate-400">{activeGrammar.exceptionsEn}</p>
+                  )}
+                  {grammarViewMode !== 'en' && (
+                    <p
+                      className="mt-1 font-urdu text-slate-700 dark:text-slate-300"
+                      dir="rtl"
+                      lang="ur"
+                    >
                       {activeGrammar.exceptionsUr}
                     </p>
                   )}
                 </div>
-                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800">
-                  <div className="font-semibold text-slate-900 dark:text-white">Common Mistakes</div>
-                  <p className="mt-1 text-slate-600 dark:text-slate-400">{activeGrammar.commonMistakesEn}</p>
-                  {isUrdu && (
-                    <p className="mt-1 font-urdu text-slate-700 dark:text-slate-300" dir="rtl">
+                <div className="p-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/20">
+                  <div className="font-semibold text-amber-900 dark:text-amber-300 flex items-center gap-1.5">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    Common Mistakes Warning
+                  </div>
+                  {grammarViewMode !== 'ur' && (
+                    <p className="mt-1 text-amber-900/80 dark:text-amber-200/90">
+                      {activeGrammar.commonMistakesEn}
+                    </p>
+                  )}
+                  {grammarViewMode !== 'en' && (
+                    <p
+                      className="mt-1 font-urdu text-amber-900 dark:text-amber-200"
+                      dir="rtl"
+                      lang="ur"
+                    >
                       {activeGrammar.commonMistakesUr}
                     </p>
                   )}
                 </div>
               </div>
 
-              {/* Grammar Topic Check */}
+              {/* 6. Interactive Practice Mini-Quiz */}
               {activeGrammar.quiz.map((q) => {
                 const chosen = grammarAnswer[q.id];
                 const isCorrect = chosen === q.correctAnswer;
@@ -1303,8 +1460,12 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                     <div className="text-sm font-semibold text-slate-900 dark:text-white">
                       Lesson Check: {q.promptEn}
                     </div>
-                    {isUrdu && (
-                      <div className="text-xs font-urdu text-slate-600 dark:text-slate-300" dir="rtl">
+                    {grammarViewMode !== 'en' && (
+                      <div
+                        className="text-xs font-urdu text-slate-600 dark:text-slate-300"
+                        dir="rtl"
+                        lang="ur"
+                      >
                         {q.promptUr}
                       </div>
                     )}
@@ -1330,7 +1491,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                               });
                             }
                           }}
-                          className={`px-3.5 py-2 rounded-lg border text-xs font-medium ${
+                          className={`min-h-[44px] md:min-h-[36px] px-3.5 py-2 rounded-lg border text-xs font-medium ${
                             chosen === opt
                               ? opt === q.correctAnswer
                                 ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
@@ -1343,11 +1504,18 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                       ))}
                     </div>
                     {chosen && (
-                      <div className="text-xs text-slate-700 dark:text-slate-300">
-                        <span className="font-semibold">
-                          {isCorrect ? 'Correct: ' : `Answer: ${q.correctAnswer} — `}
-                        </span>
-                        {q.explanationEn}
+                      <div className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
+                        <div>
+                          <span className="font-semibold">
+                            {isCorrect ? 'Correct: ' : `Answer: ${q.correctAnswer} — `}
+                          </span>
+                          {q.explanationEn}
+                        </div>
+                        {grammarViewMode !== 'en' && q.explanationUr && (
+                          <div className="font-urdu" dir="rtl" lang="ur">
+                            {q.explanationUr}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1832,9 +2000,22 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 )}
               </div>
 
-              <div className="p-5 rounded-xl bg-[#F8FAFC] dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-                <div className="text-xl font-semibold text-slate-900 dark:text-white">
-                  {activeSpeakingPhrase.text}
+              <div className="p-5 rounded-xl bg-[#F8FAFC] dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div
+                  className="text-xl font-semibold text-slate-900 dark:text-white flex flex-wrap gap-1.5"
+                  dir={lang.rtl ? 'rtl' : 'ltr'}
+                >
+                  {activeSpeakingPhrase.text.split(/\s+/).map((token, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => playAudio(token)}
+                      className="px-1.5 py-0.5 rounded hover:bg-[#0D9488]/10 hover:text-[#0D9488] transition-colors"
+                      title={`Tap to hear "${token}"`}
+                    >
+                      {token}
+                    </button>
+                  ))}
                 </div>
                 <div className="text-xs text-[#0D9488]">
                   Syllable breakdown: {activeSpeakingPhrase.syllables}
@@ -1846,7 +2027,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => playAudio(activeSpeakingPhrase.text)}
-                  className="px-4 py-2 rounded-lg bg-[#0D9488] text-white text-xs font-medium flex items-center gap-2"
+                  className="min-h-[44px] md:min-h-[38px] px-4 py-2 rounded-lg bg-[#0D9488] text-white text-xs font-medium flex items-center gap-2"
                 >
                   <Volume2 className="w-4 h-4" />
                   Play Native Reference
@@ -1854,7 +2035,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => playAudio(activeSpeakingPhrase.text, true)}
-                  className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                  className="min-h-[44px] md:min-h-[38px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
                 >
                   Play Slow (0.7x)
                 </button>
@@ -1865,23 +2046,27 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                       ? (stopSpeaking(), setPlaylistActive(false))
                       : playPlaylistFrom(0)
                   }
-                  className="px-3.5 py-2 min-w-[146px] justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1.5 transition-transform active:scale-[0.97]"
+                  className="min-h-[44px] md:min-h-[38px] px-3.5 py-2 min-w-[146px] justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1.5 transition-transform active:scale-[0.97]"
                 >
                   <ListMusic className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-blue-400 shrink-0" />
                   <span>{playlistActive ? 'Stop Playlist' : 'Listening Playlist'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={startRepeatAfterMe}
-                  className="px-3.5 py-2 min-w-[186px] justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium transition-transform active:scale-[0.97]"
+                  onClick={toggleRepeatLoop}
+                  className={`min-h-[44px] md:min-h-[38px] px-3.5 py-2 min-w-[186px] justify-center rounded-lg border text-xs font-medium transition-transform active:scale-[0.97] ${
+                    loopSpeakingEnabled
+                      ? 'border-[#0D9488] bg-[#0D9488]/10 text-[#0D9488]'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
                 >
-                  {repeatLoopActive ? 'Listening... Ready to Repeat' : 'Repeat-After-Me (0.7x)'}
+                  {loopSpeakingEnabled ? 'Stop Loop Repeat' : 'Loop Repeat-After-Me (0.7x)'}
                 </button>
                 {!isRecording ? (
                   <button
                     type="button"
                     onClick={startRecording}
-                    className="px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium flex items-center gap-2"
+                    className="min-h-[44px] md:min-h-[38px] px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium flex items-center gap-2"
                   >
                     <Mic className="w-4 h-4" />
                     Record Yourself
@@ -1890,7 +2075,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={stopRecording}
-                    className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-medium flex items-center gap-2"
+                    className="min-h-[44px] md:min-h-[38px] px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-medium flex items-center gap-2"
                   >
                     <Square className="w-4 h-4" />
                     Stop Recording
@@ -1899,7 +2084,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => onSaveDifficultWord(activeSpeakingPhrase.text)}
-                  className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                  className="min-h-[44px] md:min-h-[38px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
                 >
                   Save Difficult Phrase
                 </button>
@@ -1929,14 +2114,35 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
               <p className="text-xs text-slate-600 dark:text-slate-400">
                 {speechRecSupport.note}
               </p>
-              {speechRecSupport.supported && (
+              {speechRecSupport.supported && !sttFallbackGuide ? (
                 <button
                   type="button"
                   onClick={runBrowserRecognition}
-                  className="px-4 py-2 rounded-lg border border-[#1D4ED8] text-[#1D4ED8] dark:text-blue-400 text-xs font-medium"
+                  className="min-h-[44px] md:min-h-[38px] px-4 py-2 rounded-lg border border-[#1D4ED8] text-[#1D4ED8] dark:text-blue-400 text-xs font-medium"
                 >
                   Test Browser Speech Recognition
                 </button>
+              ) : (
+                <div className="p-3.5 rounded-xl bg-teal-50/70 dark:bg-teal-950/20 border border-teal-200 dark:border-teal-900 space-y-2 text-xs">
+                  <div className="font-semibold text-[#0F294A] dark:text-teal-200">
+                    Listen &amp; Self-Compare Phonetic Breakdown
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-300">
+                    Tap any syllable or word below, play the slow reference audio, then rate your clarity honestly.
+                  </p>
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {activeSpeakingPhrase.syllables.split(/\s+|·/).filter(Boolean).map((syl, sIdx) => (
+                      <button
+                        key={sIdx}
+                        type="button"
+                        onClick={() => playAudio(syl, true)}
+                        className="min-h-[36px] px-2.5 py-1 rounded bg-white dark:bg-slate-900 border border-teal-200 dark:border-teal-800 font-medium text-slate-800 dark:text-slate-100"
+                      >
+                        {syl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
               {recognizedText && (
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
@@ -1948,7 +2154,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                 <div className="text-xs font-semibold text-slate-900 dark:text-white">
                   Honest Self-Assessment (How clear did your recording match?)
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   {[1, 2, 3, 4, 5].map((rating) => (
                     <button
                       key={rating}
@@ -1957,7 +2163,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                         setSelfRating(rating);
                         onLogStudyMinutes(2);
                       }}
-                      className={`w-9 h-9 rounded-lg border text-xs font-semibold tabular-nums ${
+                      className={`min-w-[44px] min-h-[44px] rounded-lg border text-xs font-semibold tabular-nums ${
                         selfRating === rating
                           ? 'bg-[#0D9488] text-white border-[#0D9488]'
                           : 'border-slate-200 dark:border-slate-700'
@@ -2151,12 +2357,22 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                       {p.category} · {lang.englishName}
                     </div>
                     <div
-                      className={`text-lg font-semibold text-slate-900 dark:text-white ${
+                      className={`text-lg font-semibold text-slate-900 dark:text-white flex flex-wrap gap-1 ${
                         lang.rtl ? 'font-arabic text-xl' : ''
                       }`}
                       dir={lang.rtl ? 'rtl' : 'ltr'}
                     >
-                      {p.phrase}
+                      {p.phrase.split(/\s+/).map((tok, tIdx) => (
+                        <button
+                          key={tIdx}
+                          type="button"
+                          onClick={() => playAudio(tok)}
+                          className="px-0.5 rounded hover:bg-[#0D9488]/10 hover:text-[#0D9488] transition-colors"
+                          title={`Hear "${tok}"`}
+                        >
+                          {tok}
+                        </button>
+                      ))}
                     </div>
                     <div className="text-xs font-mono text-slate-500">
                       Pronunciation: {p.pronunciation}
@@ -2168,6 +2384,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                       <div
                         className="text-sm font-urdu text-teal-800 dark:text-teal-300"
                         dir="rtl"
+                        lang="ur"
                       >
                         {p.meaningUr}
                       </div>
@@ -2184,7 +2401,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                         playAudio(p.phrase);
                         onLogStudyMinutes(1);
                       }}
-                      className="px-3 py-1.5 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-medium flex items-center gap-1.5"
+                      className="min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-medium flex items-center gap-1.5"
                     >
                       <Volume2 className="w-3.5 h-3.5" />
                       Listen
@@ -2192,7 +2409,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={() => playAudio(p.phrase, true)}
-                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                      className="min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
                     >
                       Slow (0.7x)
                     </button>
@@ -2203,7 +2420,7 @@ export const LearnWorkspace: React.FC<LearnWorkspaceProps> = ({
                           onAddPhraseToRevision(p);
                           setSavedPhraseIds((prev) => new Set(prev).add(p.id));
                         }}
-                        className={`ml-auto px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${
+                        className={`ms-auto min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${
                           saved
                             ? 'bg-emerald-600 text-white'
                             : 'border border-slate-200 dark:border-slate-700 hover:border-[#0D9488]'

@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
+  Award,
   Bookmark,
   Check,
   ChevronLeft,
@@ -35,6 +36,7 @@ import type {
   CEFRLevel,
   CustomCurriculumPack,
   LanguageId,
+  LanguageMetadata,
   MistakeRecord,
   RevisionHistoryEntry,
   RevisionItem,
@@ -42,8 +44,9 @@ import type {
   VocabularyEntry,
 } from '../types/academy';
 import { getLocalDateKey } from '../utils/dateUtils';
-import { classifyRevisionQueue, computeRevisionAccuracy } from '../utils/sm2';
+import { classifyRevisionQueue, computeRevisionAccuracy, isHardCard } from '../utils/sm2';
 import { speakText, stopSpeaking } from '../utils/speechEngine';
+import { useVirtualList } from '../utils/useVirtualList';
 
 interface VocabularyAndRevisionViewProps {
   profile: UserProfile;
@@ -90,6 +93,268 @@ const CEFR_TEXT_COLOR: Record<CEFRLevel, string> = {
   B2: 'text-indigo-700 dark:text-indigo-400',
 };
 
+const AZ_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+
+function getGrammarBadge(
+  entry: VocabularyEntry,
+  langId: LanguageId
+): { label: string; className: string } | null {
+  const g = (entry.gender ?? '').toLowerCase().trim();
+  const wLower = entry.word.toLowerCase().trim();
+
+  if (langId === 'de') {
+    if (g === 'der' || g === 'masculine' || g === 'm' || wLower.startsWith('der ')) {
+      return {
+        label: 'der · Masculine',
+        className: 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300',
+      };
+    }
+    if (g === 'die' || g === 'feminine' || g === 'f' || wLower.startsWith('die ')) {
+      return {
+        label: 'die · Feminine',
+        className: 'bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300',
+      };
+    }
+    if (g === 'das' || g === 'neuter' || g === 'n' || wLower.startsWith('das ')) {
+      return {
+        label: 'das · Neuter',
+        className: 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300',
+      };
+    }
+    return null;
+  }
+
+  if (entry.gender && entry.gender.trim()) {
+    return {
+      label: entry.gender.trim(),
+      className: 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300',
+    };
+  }
+  return null;
+}
+
+interface VocabEntryCardProps {
+  entry: VocabularyEntry;
+  lang: LanguageMetadata;
+  isUrdu: boolean;
+  bookmarked: boolean;
+  inRevision: boolean;
+  collections: UserProfile['collections'];
+  onTrackViewed: (wordId: string) => void;
+  onToggleBookmark: (wordId: string) => void;
+  onAddToCollection: (collectionId: string, wordId: string) => void;
+  onAddToRevision: (entry: VocabularyEntry) => void;
+  onMarkWordLearned?: (wordId: string) => void;
+  onSelectRelated: (word: string) => void;
+}
+
+const VocabEntryCard = React.memo<VocabEntryCardProps>(
+  ({
+    entry,
+    lang,
+    isUrdu,
+    bookmarked,
+    inRevision,
+    collections,
+    onTrackViewed,
+    onToggleBookmark,
+    onAddToCollection,
+    onAddToRevision,
+    onMarkWordLearned,
+    onSelectRelated,
+  }) => {
+    const grammarBadge = getGrammarBadge(entry, lang.id);
+    return (
+      <div
+        className={`bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 ${CEFR_ACCENT_BAR[entry.cefrLevel]} rounded-2xl p-5 space-y-3`}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+              <span className={`font-semibold ${CEFR_TEXT_COLOR[entry.cefrLevel]}`}>
+                {entry.cefrLevel}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{entry.topic}</span>
+              <span aria-hidden="true">·</span>
+              <span>{entry.partOfSpeech}</span>
+              {entry.frequencyRank ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">#{entry.frequencyRank}</span>
+                </>
+              ) : null}
+              {grammarBadge && (
+                <span className={`px-2 py-0.5 rounded font-semibold text-[11px] ${grammarBadge.className}`}>
+                  {grammarBadge.label}
+                </span>
+              )}
+            </div>
+            <h3
+              className={`text-xl font-semibold text-slate-900 dark:text-white mt-0.5 ${
+                lang.rtl ? 'font-arabic' : ''
+              }`}
+              dir={lang.rtl ? 'rtl' : 'ltr'}
+            >
+              {entry.word}
+            </h3>
+            <div className="text-xs font-mono text-slate-500 mt-0.5">
+              {entry.ipa ? `${entry.ipa} · ` : ''}
+              {entry.pronunciation && entry.pronunciation !== entry.word
+                ? `"${entry.pronunciation}"`
+                : ''}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                onTrackViewed(entry.id);
+                speakText(entry.word, lang.speechLocale);
+              }}
+              className="min-h-[44px] min-w-[44px] md:min-h-[36px] md:min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] hover:bg-teal-50 dark:hover:bg-teal-950/30"
+              title="Listen"
+              aria-label={`Listen to ${entry.word}`}
+            >
+              <Volume2 className="w-4 h-4 text-[#0D9488]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onTrackViewed(entry.id);
+                onToggleBookmark(entry.id);
+              }}
+              className={`min-h-[44px] min-w-[44px] md:min-h-[36px] md:min-w-[36px] flex items-center justify-center rounded-lg border ${
+                bookmarked
+                  ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30 text-amber-600'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-400'
+              }`}
+              title="Bookmark"
+              aria-label={`Bookmark ${entry.word}`}
+            >
+              <Bookmark className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="text-sm text-slate-900 dark:text-slate-100 font-semibold">
+          {entry.meaningEn}
+        </div>
+        <div
+          className="text-sm text-teal-800 dark:text-teal-300 font-urdu"
+          dir="rtl"
+          lang="ur"
+        >
+          {entry.meaningUr}
+        </div>
+
+        {entry.pluralOrConjugation && (
+          <div className="text-xs text-slate-500">
+            Forms:{' '}
+            <span className="text-slate-700 dark:text-slate-300">
+              {entry.pluralOrConjugation}
+            </span>
+          </div>
+        )}
+
+        {entry.exampleSentence.trim().length > 0 && (
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs space-y-1">
+            <div className="flex items-center justify-between gap-2 font-medium text-slate-900 dark:text-white">
+              <span dir={lang.rtl ? 'rtl' : 'ltr'}>{entry.exampleSentence}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  onTrackViewed(entry.id);
+                  speakText(entry.exampleSentence, lang.speechLocale);
+                }}
+                className="min-h-[36px] px-2 text-[#0D9488] hover:underline shrink-0"
+              >
+                Play
+              </button>
+            </div>
+            {entry.exampleTranslationEn && (
+              <div className="text-slate-600 dark:text-slate-400">
+                {entry.exampleTranslationEn}
+              </div>
+            )}
+            {isUrdu && entry.exampleTranslationUr && (
+              <div className="text-slate-600 dark:text-slate-300 font-urdu" dir="rtl" lang="ur">
+                {entry.exampleTranslationUr}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="text-xs text-slate-500 space-y-1.5">
+          {entry.commonMistakeEn && (
+            <div>
+              <strong className="text-slate-700 dark:text-slate-300">Tip: </strong>
+              {entry.commonMistakeEn}
+            </div>
+          )}
+          {entry.synonyms.length > 0 && <div>Synonyms: {entry.synonyms.join(', ')}</div>}
+          {entry.relatedWords.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <span>Related:</span>
+              {entry.relatedWords.map((rel) => (
+                <button
+                  key={rel}
+                  type="button"
+                  onClick={() => onSelectRelated(rel)}
+                  className="min-h-[32px] px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] text-[11px] text-[#1D4ED8] dark:text-blue-400"
+                >
+                  {rel}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <select
+            defaultValue=""
+            aria-label={`Add ${entry.word} to collection`}
+            onChange={(e) => {
+              if (e.target.value) {
+                onTrackViewed(entry.id);
+                onAddToCollection(e.target.value, entry.id);
+                e.target.value = '';
+              }
+            }}
+            className="min-h-[44px] md:min-h-[34px] px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+          >
+            <option value="">+ Add to collection</option>
+            {collections.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              onTrackViewed(entry.id);
+              onAddToRevision(entry);
+              onMarkWordLearned?.(entry.id);
+            }}
+            className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${
+              inRevision
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                : 'bg-[#0F294A] hover:bg-[#173B69] text-white'
+            }`}
+          >
+            {inRevision ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+            {inRevision ? 'In SM-2 Deck' : 'Add to SM-2'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+);
+VocabEntryCard.displayName = 'VocabEntryCard';
+
 export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps> = ({
   profile,
   revisions,
@@ -114,16 +379,26 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
     'library' | 'flashcards' | 'online' | 'revision' | 'weak' | 'mistakes'
   >(initialSubView ?? 'library');
 
-  // Filters & Pagination
+  // Filters, Virtualization & Pagination
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
+  const deferredSearch = useDeferredValue(searchQuery);
   const [levelFilter, setLevelFilter] = useState<'ALL' | CEFRLevel>('ALL');
   const [topicFilter, setTopicFilter] = useState<string>('ALL');
-  const [quickFilter, setQuickFilter] = useState<'all' | 'bookmarked' | 'learned' | 'difficult'>('all');
+  const [quickFilter, setQuickFilter] = useState<
+    'all' | 'bookmarked' | 'learned' | 'difficult' | 'recent' | 'low-ease'
+  >('all');
+  const [alphaJumpFilter, setAlphaJumpFilter] = useState<string | null>(null);
+  const [recentlyViewedIds, setRecentlyViewedIds] = useState<string[]>([]);
   const [sortBy, setSortBy] = useState<'frequency' | 'alphabetical' | 'cefr'>('frequency');
   const [newCollectionName, setNewCollectionName] = useState('');
   const [challengeRevealed, setChallengeRevealed] = useState(false);
   const [pageSize, setPageSize] = useState<number>(40);
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const [isDesktopGrid, setIsDesktopGrid] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+  const [sessionReviewedCount, setSessionReviewedCount] = useState(0);
+  const [sessionPassedCount, setSessionPassedCount] = useState(0);
 
   // Quick Flashcards state
   const [flashIdx, setFlashIdx] = useState(0);
@@ -225,6 +500,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
     setLevelFilter('ALL');
     setTopicFilter('ALL');
     setQuickFilter('all');
+    setAlphaJumpFilter(null);
     setChallengeRevealed(false);
     setFlipped(false);
     setCurrentPage(1);
@@ -232,6 +508,8 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
     setFlashFlipped(false);
     setOnlineResult(null);
     setOnlineError(null);
+    setSessionReviewedCount(0);
+    setSessionPassedCount(0);
     if (initialSearchQuery) {
       setViewMode('library');
     } else if (initialSubView) {
@@ -240,10 +518,21 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
   }, [lang.id, initialSearchQuery, initialSubView]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setIsDesktopGrid(window.innerWidth >= 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
     setCurrentPage(1);
     setFlashIdx(0);
     setFlashFlipped(false);
-  }, [searchQuery, levelFilter, topicFilter, quickFilter, sortBy, pageSize]);
+  }, [deferredSearch, levelFilter, topicFilter, quickFilter, alphaJumpFilter, sortBy, pageSize]);
+
+  const trackViewedWord = (wordId: string) => {
+    setRecentlyViewedIds((prev) => [wordId, ...prev.filter((id) => id !== wordId)].slice(0, 40));
+  };
 
   const topics = useMemo(
     () => Array.from(new Set(allVocab.map((v) => v.topic))),
@@ -316,8 +605,20 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
     [difficultWordsForLang]
   );
 
+  const lowEaseWordSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of revisions) {
+      if (r.languageId === lang.id && isHardCard(r)) {
+        set.add(r.word.toLowerCase());
+      }
+    }
+    return set;
+  }, [revisions, lang.id]);
+
+  const recentSet = useMemo(() => new Set(recentlyViewedIds), [recentlyViewedIds]);
+
   const filteredVocab = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const list = allVocab.filter((v) => {
       if (v.languageId !== lang.id) return false;
       if (levelFilter !== 'ALL' && v.cefrLevel !== levelFilter) return false;
@@ -326,6 +627,22 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
       if (quickFilter === 'bookmarked' && !langBookmarksSet.has(v.id)) return false;
       if (quickFilter === 'learned' && !learnedSet.has(v.id)) return false;
       if (quickFilter === 'difficult' && !difficultLowerSet.has(v.word.toLowerCase())) return false;
+      if (quickFilter === 'recent' && !recentSet.has(v.id)) return false;
+      if (quickFilter === 'low-ease' && !lowEaseWordSet.has(v.word.toLowerCase())) return false;
+      if (alphaJumpFilter) {
+        const strippedWord = v.word
+          .replace(/^(der|die|das|el|la|le|un|une|het|de)\s+/i, '')
+          .trim()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase();
+        const firstCh = strippedWord.charAt(0);
+        if (alphaJumpFilter === '#') {
+          if (/^[A-Z]$/.test(firstCh)) return false;
+        } else if (firstCh !== alphaJumpFilter) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         v.word.toLowerCase().includes(q) ||
@@ -348,14 +665,17 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
   }, [
     allVocab,
     lang.id,
-    searchQuery,
+    deferredSearch,
     levelFilter,
     topicFilter,
     quickFilter,
+    alphaJumpFilter,
     sortBy,
     langBookmarksSet,
     learnedSet,
     difficultLowerSet,
+    recentSet,
+    lowEaseWordSet,
     allVocabIdSet,
   ]);
 
@@ -365,6 +685,19 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
     const start = (safePage - 1) * pageSize;
     return filteredVocab.slice(start, start + pageSize);
   }, [filteredVocab, safePage, pageSize]);
+
+  const revisionIdsSet = useMemo(() => new Set(revisions.map((r) => r.id)), [revisions]);
+  const virtualGrid = useVirtualList({
+    itemCount: displayedVocab.length,
+    estimatedRowHeight: 330,
+    containerHeight: 740,
+    overscan: 3,
+    columns: isDesktopGrid ? 2 : 1,
+  });
+  const visibleVocabSlice = useMemo(
+    () => displayedVocab.slice(virtualGrid.startIndex, virtualGrid.endIndex),
+    [displayedVocab, virtualGrid.startIndex, virtualGrid.endIndex]
+  );
 
   // Flashcard deck derived from current filteredVocab
   const flashDeck = useMemo(() => {
@@ -433,6 +766,10 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
     () => langRevisions.filter((r) => r.weakCount > 0 || r.lapses > 0),
     [langRevisions]
   );
+  const hardCards = useMemo(
+    () => langRevisions.filter((r) => isHardCard(r)),
+    [langRevisions]
+  );
 
   const revisionAccuracy = useMemo(
     () => computeRevisionAccuracy(revisionHistory, lang.id),
@@ -449,15 +786,48 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
   );
 
   const activeRevisionCard =
-    viewMode === 'weak' ? weakCards[0] : dueCards[0] ?? langRevisions[0];
+    viewMode === 'weak' ? weakCards[0] : dueCards[0] ?? (sessionReviewedCount > 0 ? null : langRevisions[0]);
 
   const handleRate = (quality: 1 | 2 | 3 | 4 | 5) => {
     if (!activeRevisionCard) return;
     const elapsed = Math.max(300, Date.now() - cardStartTimeRef.current);
     onReviewCard(activeRevisionCard.id, quality, elapsed);
+    setSessionReviewedCount((c) => c + 1);
+    if (quality >= 3) {
+      setSessionPassedCount((p) => p + 1);
+    }
     setFlipped(false);
     cardStartTimeRef.current = Date.now();
   };
+
+  // Keyboard shortcuts for SM-2 Revision & Weak Words (Space to flip, 1-4 to rate)
+  useEffect(() => {
+    if ((viewMode !== 'revision' && viewMode !== 'weak') || !activeRevisionCard) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === ' ') {
+        e.preventDefault();
+        setFlipped((f) => !f);
+      } else if (flipped) {
+        if (e.key === '1') {
+          e.preventDefault();
+          handleRate(1);
+        } else if (e.key === '2') {
+          e.preventDefault();
+          handleRate(3);
+        } else if (e.key === '3') {
+          e.preventDefault();
+          handleRate(4);
+        } else if (e.key === '4') {
+          e.preventDefault();
+          handleRate(5);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const handleRunOnlineLookup = async (customQuery?: string) => {
     const q = (customQuery ?? onlineQuery).trim();
@@ -643,6 +1013,10 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
 
   return (
     <div className="space-y-6">
+      <h1 className="sr-only">
+        {lang.englishName} Vocabulary Library and SM-2 Spaced Revision
+      </h1>
+
       {/* Mode Bar */}
       <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-lg">
@@ -665,7 +1039,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                 setFlipped(false);
                 cardStartTimeRef.current = Date.now();
               }}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === tab.id
                   ? 'bg-[#0F294A] text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -775,20 +1149,22 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
           <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
               <div className="md:col-span-5 relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <Search className="w-4 h-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search word, English, Urdu, or topic..."
-                  className="w-full pl-10 pr-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-[#0D9488]"
+                  aria-label="Search vocabulary"
+                  className="w-full min-h-[44px] md:min-h-[38px] ps-10 pe-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-[#0D9488]"
                 />
               </div>
 
               <select
+                aria-label="Filter by CEFR level"
                 value={levelFilter}
                 onChange={(e) => setLevelFilter(e.target.value as 'ALL' | CEFRLevel)}
-                className="md:col-span-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="md:col-span-2 min-h-[44px] md:min-h-[38px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
               >
                 <option value="ALL">All Levels ({allVocab.length})</option>
                 <option value="A1">CEFR A1 ({cefrCounts.A1})</option>
@@ -798,9 +1174,10 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
               </select>
 
               <select
+                aria-label="Filter by topic"
                 value={topicFilter}
                 onChange={(e) => setTopicFilter(e.target.value)}
-                className="md:col-span-3 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="md:col-span-3 min-h-[44px] md:min-h-[38px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
               >
                 <option value="ALL">All Topics ({topics.length})</option>
                 {topics.map((t) => (
@@ -814,7 +1191,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as 'frequency' | 'alphabetical' | 'cefr')}
                 aria-label="Sort vocabulary"
-                className="md:col-span-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                className="md:col-span-2 min-h-[44px] md:min-h-[38px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
               >
                 <option value="frequency">Most Common</option>
                 <option value="alphabetical">A–Z Order</option>
@@ -830,12 +1207,14 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                   { id: 'bookmarked' as const, label: `Bookmarked (${langBookmarksSet.size})` },
                   { id: 'learned' as const, label: `Recently Learned (${learnedSet.size})` },
                   { id: 'difficult' as const, label: `Saved Difficult (${difficultWordsForLang.length})` },
+                  { id: 'low-ease' as const, label: `Hard SM-2 (${lowEaseWordSet.size})` },
+                  { id: 'recent' as const, label: `Recently Viewed (${recentlyViewedIds.length})` },
                 ].map((qf) => (
                   <button
                     key={qf.id}
                     type="button"
                     onClick={() => setQuickFilter(qf.id)}
-                    className={`px-3 py-1.5 rounded-lg border font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg border font-medium transition-colors whitespace-nowrap shrink-0 ${
                       quickFilter === qf.id
                         ? 'border-[#0D9488] bg-[#0D9488] text-white'
                         : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-slate-300'
@@ -850,7 +1229,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                 <button
                   type="button"
                   onClick={() => setViewMode('flashcards')}
-                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <Layers className="w-3.5 h-3.5" />
                   Study as Flashcards
@@ -858,12 +1237,54 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                 <button
                   type="button"
                   onClick={handleExportCsv}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] text-slate-700 dark:text-slate-200 font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5 text-[#0D9488]" />
                   Export CSV
                 </button>
               </div>
+            </div>
+
+            {/* A-Z Quick-Jump Index Bar */}
+            <div className="flex flex-wrap items-center gap-1 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px]">
+              <span className="text-slate-500 me-1 font-medium">A–Z Jump:</span>
+              <button
+                type="button"
+                onClick={() => setAlphaJumpFilter(null)}
+                className={`min-h-[32px] px-2 rounded border font-medium ${
+                  alphaJumpFilter === null
+                    ? 'bg-[#0F294A] text-white border-[#0F294A]'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                All
+              </button>
+              {AZ_LETTERS.map((ch) => (
+                <button
+                  key={ch}
+                  type="button"
+                  onClick={() => setAlphaJumpFilter((prev) => (prev === ch ? null : ch))}
+                  className={`min-h-[32px] min-w-[26px] px-1.5 rounded border font-medium ${
+                    alphaJumpFilter === ch
+                      ? 'bg-[#0D9488] text-white border-[#0D9488]'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-[#0D9488]'
+                  }`}
+                >
+                  {ch}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setAlphaJumpFilter((prev) => (prev === '#' ? null : '#'))}
+                className={`min-h-[32px] min-w-[26px] px-1.5 rounded border font-medium ${
+                  alphaJumpFilter === '#'
+                    ? 'bg-[#0D9488] text-white border-[#0D9488]'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-[#0D9488]'
+                }`}
+                title="Non-Latin script characters"
+              >
+                #
+              </button>
             </div>
 
             {/* Personal Collections Quick Bar */}
@@ -936,11 +1357,12 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                     aria-label="Words per page"
                     value={pageSize}
                     onChange={(e) => setPageSize(Number(e.target.value))}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    className="min-h-[44px] md:min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
                   >
                     <option value={40}>40 per page</option>
-                    <option value={100}>100 per page</option>
-                    <option value={250}>250 per page</option>
+                    <option value={100}>100 per page (Virtualized)</option>
+                    <option value={250}>250 per page (Virtualized)</option>
+                    <option value={2500}>All Loaded (Virtualized)</option>
                   </select>
 
                   <div className="flex items-center gap-1">
@@ -948,7 +1370,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                       type="button"
                       disabled={safePage <= 1}
                       onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:border-[#0D9488]"
+                      className="min-h-[44px] min-w-[44px] md:min-h-[34px] md:min-w-[34px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:border-[#0D9488]"
                       aria-label="Previous page"
                     >
                       <ChevronLeft className="w-4 h-4" />
@@ -960,7 +1382,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                       type="button"
                       disabled={safePage >= totalPages}
                       onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:border-[#0D9488]"
+                      className="min-h-[44px] min-w-[44px] md:min-h-[34px] md:min-w-[34px] flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:border-[#0D9488]"
                       aria-label="Next page"
                     >
                       <ChevronRight className="w-4 h-4" />
@@ -969,183 +1391,40 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {displayedVocab.map((entry) => {
-                  const bookmarked = langBookmarksSet.has(entry.id);
-                  const inRevision = revisions.some((r) => r.id === `rev-${entry.id}`);
-                  return (
-                    <div
+              <div
+                ref={virtualGrid.containerRef}
+                onScroll={virtualGrid.onScroll}
+                className={
+                  virtualGrid.isVirtualized
+                    ? 'max-h-[740px] overflow-y-auto pe-1 rounded-2xl'
+                    : undefined
+                }
+              >
+                {virtualGrid.topSpacerPx > 0 && (
+                  <div style={{ height: virtualGrid.topSpacerPx }} aria-hidden="true" />
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {visibleVocabSlice.map((entry) => (
+                    <VocabEntryCard
                       key={entry.id}
-                      className={`bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 ${CEFR_ACCENT_BAR[entry.cefrLevel]} rounded-2xl p-5 space-y-3`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
-                            <span className={`font-semibold ${CEFR_TEXT_COLOR[entry.cefrLevel]}`}>
-                              {entry.cefrLevel}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span>{entry.topic}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{entry.partOfSpeech}</span>
-                            {entry.frequencyRank ? (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="tabular-nums">#{entry.frequencyRank}</span>
-                              </>
-                            ) : null}
-                            {entry.gender ? ` · ${entry.gender}` : ''}
-                          </div>
-                          <h3
-                            className={`text-xl font-semibold text-slate-900 dark:text-white mt-0.5 ${
-                              lang.rtl ? 'font-arabic' : ''
-                            }`}
-                            dir={lang.rtl ? 'rtl' : 'ltr'}
-                          >
-                            {entry.word}
-                          </h3>
-                          <div className="text-xs font-mono text-slate-500 mt-0.5">
-                            {entry.ipa ? `${entry.ipa} · ` : ''}
-                            {entry.pronunciation && entry.pronunciation !== entry.word
-                              ? `"${entry.pronunciation}"`
-                              : ''}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => speakText(entry.word, lang.speechLocale)}
-                            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] hover:bg-teal-50 dark:hover:bg-teal-950/30"
-                            title="Listen"
-                          >
-                            <Volume2 className="w-4 h-4 text-[#0D9488]" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onToggleBookmark(entry.id)}
-                            className={`p-2 rounded-lg border ${
-                              bookmarked
-                                ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30 text-amber-600'
-                                : 'border-slate-200 dark:border-slate-700 text-slate-400'
-                            }`}
-                            title="Bookmark"
-                          >
-                            <Bookmark className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="text-sm text-slate-900 dark:text-slate-100 font-semibold">
-                        {entry.meaningEn}
-                      </div>
-                      <div className="text-sm text-teal-800 dark:text-teal-300 font-urdu" dir="rtl">
-                        {entry.meaningUr}
-                      </div>
-
-                      {entry.pluralOrConjugation && (
-                        <div className="text-xs text-slate-500">
-                          Forms:{' '}
-                          <span className="text-slate-700 dark:text-slate-300">
-                            {entry.pluralOrConjugation}
-                          </span>
-                        </div>
-                      )}
-
-                      {entry.exampleSentence.trim().length > 0 && (
-                        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs space-y-1">
-                          <div className="flex items-center justify-between gap-2 font-medium text-slate-900 dark:text-white">
-                            <span dir={lang.rtl ? 'rtl' : 'ltr'}>{entry.exampleSentence}</span>
-                            <button
-                              type="button"
-                              onClick={() => speakText(entry.exampleSentence, lang.speechLocale)}
-                              className="text-[#0D9488] hover:underline shrink-0"
-                            >
-                              Play
-                            </button>
-                          </div>
-                          {entry.exampleTranslationEn && (
-                            <div className="text-slate-600 dark:text-slate-400">
-                              {entry.exampleTranslationEn}
-                            </div>
-                          )}
-                          {isUrdu && entry.exampleTranslationUr && (
-                            <div className="text-slate-600 dark:text-slate-300 font-urdu" dir="rtl">
-                              {entry.exampleTranslationUr}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      <div className="text-xs text-slate-500 space-y-1.5">
-                        {entry.commonMistakeEn && (
-                          <div>
-                            <strong className="text-slate-700 dark:text-slate-300">Tip: </strong>
-                            {entry.commonMistakeEn}
-                          </div>
-                        )}
-                        {entry.synonyms.length > 0 && (
-                          <div>Synonyms: {entry.synonyms.join(', ')}</div>
-                        )}
-                        {entry.relatedWords.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                            <span>Related:</span>
-                            {entry.relatedWords.map((rel) => (
-                              <button
-                                key={rel}
-                                type="button"
-                                onClick={() => setSearchQuery(rel)}
-                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:border-[#0D9488] text-[11px] text-[#1D4ED8] dark:text-blue-400"
-                              >
-                                {rel}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                        <select
-                          defaultValue=""
-                          onChange={(e) => {
-                            if (e.target.value) {
-                              onAddToCollection(e.target.value, entry.id);
-                              e.target.value = '';
-                            }
-                          }}
-                          className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                        >
-                          <option value="">+ Add to collection</option>
-                          {profile.collections.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onAddToRevision(entry);
-                            onMarkWordLearned?.(entry.id);
-                          }}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${
-                            inRevision
-                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                              : 'bg-[#0F294A] hover:bg-[#173B69] text-white'
-                          }`}
-                        >
-                          {inRevision ? (
-                            <Check className="w-3.5 h-3.5" />
-                          ) : (
-                            <Plus className="w-3.5 h-3.5" />
-                          )}
-                          {inRevision ? 'In SM-2 Deck' : 'Add to SM-2'}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                      entry={entry}
+                      lang={lang}
+                      isUrdu={isUrdu}
+                      bookmarked={langBookmarksSet.has(entry.id)}
+                      inRevision={revisionIdsSet.has(`rev-${entry.id}`)}
+                      collections={profile.collections}
+                      onTrackViewed={trackViewedWord}
+                      onToggleBookmark={onToggleBookmark}
+                      onAddToCollection={onAddToCollection}
+                      onAddToRevision={onAddToRevision}
+                      onMarkWordLearned={onMarkWordLearned}
+                      onSelectRelated={setSearchQuery}
+                    />
+                  ))}
+                </div>
+                {virtualGrid.bottomSpacerPx > 0 && (
+                  <div style={{ height: virtualGrid.bottomSpacerPx }} aria-hidden="true" />
+                )}
               </div>
 
               {totalPages > 1 && (
@@ -2109,7 +2388,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
       {(viewMode === 'revision' || viewMode === 'weak') && (
         <div className="space-y-6 max-w-3xl mx-auto">
           {/* Revision Queue & Accuracy Summary */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-rose-500 rounded-xl p-4">
               <div className="text-xs text-slate-500">Overdue Queue</div>
               <div className="text-xl font-semibold text-rose-600 tabular-nums mt-0.5">
@@ -2122,11 +2401,17 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                 {todayDueCards.length}
               </div>
             </div>
+            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-amber-500 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Hard Cards</div>
+              <div className="text-xl font-semibold text-amber-600 tabular-nums mt-0.5">
+                {hardCards.length}
+              </div>
+            </div>
             <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-sky-500 rounded-xl p-4">
               <div className="text-xs text-slate-500">Reviewed Today</div>
               <div className="text-xl font-semibold tabular-nums mt-0.5">{reviewedTodayCount}</div>
             </div>
-            <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-indigo-500 rounded-xl p-4">
+            <div className="col-span-2 sm:col-span-1 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-indigo-500 rounded-xl p-4">
               <div className="text-xs text-slate-500">Revision Accuracy</div>
               <div className="text-xl font-semibold tabular-nums mt-0.5">
                 {revisionAccuracy.accuracyPct}%
@@ -2144,14 +2429,14 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                 <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
                   {viewMode === 'weak'
                     ? `${weakCards.length} weak SM-2 cards · ${difficultWordsForLang.length} saved difficult phrases`
-                    : `${dueCards.length} due now (${overdueCards.length} overdue) · ${langRevisions.length} total in ${lang.englishName} deck`}
+                    : `${dueCards.length} due now (${overdueCards.length} overdue, ${hardCards.length} hard) · ${langRevisions.length} total in ${lang.englishName} deck`}
                 </p>
               </div>
               {viewMode === 'revision' && allVocab.length > 0 && (
                 <button
                   type="button"
                   onClick={handleSeedCoreWords}
-                  className="px-3 py-1.5 rounded-lg border border-[#0D9488] text-[#0D9488] hover:bg-[#0D9488] hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
+                  className="min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg border border-[#0D9488] text-[#0D9488] hover:bg-[#0D9488] hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   Add 10 Core Words to SM-2
@@ -2160,32 +2445,66 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
             </div>
 
             {!activeRevisionCard ? (
-              <div className="py-10 text-center space-y-3">
-                <p className="text-sm text-slate-600 dark:text-slate-400">
-                  {viewMode === 'weak'
-                    ? 'No weak SM-2 cards flagged yet! Missed items from quizzes or Document Lab appear here automatically.'
-                    : 'No cards in your SM-2 deck yet. Add words from the Vocabulary Library or Document Lab!'}
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-2.5">
-                  {viewMode === 'revision' && allVocab.length > 0 && (
+              dueCards.length === 0 && sessionReviewedCount > 0 ? (
+                <div className="p-6 rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50 dark:from-emerald-950/30 dark:to-teal-950/30 border border-emerald-200 dark:border-emerald-800 text-center space-y-3">
+                  <Award className="w-8 h-8 text-emerald-600 mx-auto" />
+                  <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
+                    Revision Session Complete!
+                  </h3>
+                  <p className="text-sm text-slate-700 dark:text-slate-300 tabular-nums">
+                    Reviewed <strong>{sessionReviewedCount}</strong> card
+                    {sessionReviewedCount === 1 ? '' : 's'} with{' '}
+                    <strong>{Math.round((sessionPassedCount / sessionReviewedCount) * 100)}%</strong>{' '}
+                    recall accuracy.
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                     <button
                       type="button"
-                      onClick={handleSeedCoreWords}
-                      className="px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-semibold flex items-center gap-1.5"
+                      onClick={() => {
+                        setSessionReviewedCount(0);
+                        setSessionPassedCount(0);
+                      }}
+                      className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0D9488] text-white text-xs font-semibold"
                     >
-                      <Plus className="w-3.5 h-3.5" />
-                      Seed 10 Starter Words
+                      Practice Full Deck
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('library')}
-                    className="px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium"
-                  >
-                    Browse Vocabulary Library
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('library')}
+                      className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium"
+                    >
+                      Browse Vocabulary Library
+                    </button>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="py-10 text-center space-y-3">
+                  <p className="text-sm text-slate-600 dark:text-slate-400">
+                    {viewMode === 'weak'
+                      ? 'No weak SM-2 cards flagged yet! Missed items from quizzes or Document Lab appear here automatically.'
+                      : 'No cards in your SM-2 deck yet. Add words from the Vocabulary Library or Document Lab!'}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    {viewMode === 'revision' && allVocab.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleSeedCoreWords}
+                        className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Seed 10 Starter Words
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('library')}
+                      className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium"
+                    >
+                      Browse Vocabulary Library
+                    </button>
+                  </div>
+                </div>
+              )
             ) : (
               <div className="space-y-6">
                 <div className="p-6 rounded-2xl bg-[#F8FAFC] dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-3">
@@ -2194,14 +2513,19 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                     {activeRevisionCard.intervalDays}d · Ease: {activeRevisionCard.easeFactor} · Weak
                     count: {activeRevisionCard.weakCount}
                   </div>
-                  <div className="text-3xl font-semibold text-slate-900 dark:text-white">
+                  <div
+                    className={`text-3xl font-semibold text-slate-900 dark:text-white ${
+                      lang.rtl ? 'font-arabic' : ''
+                    }`}
+                    dir={lang.rtl ? 'rtl' : 'ltr'}
+                  >
                     {activeRevisionCard.word}
                   </div>
                   <div className="text-xs font-mono text-slate-500">{activeRevisionCard.ipa}</div>
                   <button
                     type="button"
                     onClick={() => speakText(activeRevisionCard.word, lang.speechLocale)}
-                    className="mx-auto px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1.5"
+                    className="mx-auto min-h-[44px] px-4 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1.5"
                   >
                     <Volume2 className="w-3.5 h-3.5 text-[#0D9488]" />
                     Listen
@@ -2215,6 +2539,7 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                       <div
                         className="text-base font-urdu text-slate-700 dark:text-slate-200"
                         dir="rtl"
+                        lang="ur"
                       >
                         {activeRevisionCard.meaningUr}
                       </div>
@@ -2231,39 +2556,39 @@ export const VocabularyAndRevisionView: React.FC<VocabularyAndRevisionViewProps>
                   <button
                     type="button"
                     onClick={() => setFlipped(true)}
-                    className="w-full py-3 rounded-xl bg-[#0F294A] text-white text-sm font-medium"
+                    className="w-full min-h-[48px] py-3 rounded-xl bg-[#0F294A] text-white text-sm font-medium"
                   >
-                    Reveal Meaning &amp; Example
+                    Reveal Meaning &amp; Example (Space)
                   </button>
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                     <button
                       type="button"
                       onClick={() => handleRate(1)}
-                      className="py-2.5 px-3 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-medium"
+                      className="min-h-[48px] py-2.5 px-3 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-medium"
                     >
-                      Forgot (5 min)
+                      Forgot [1]
                     </button>
                     <button
                       type="button"
                       onClick={() => handleRate(3)}
-                      className="py-2.5 px-3 rounded-xl border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-medium"
+                      className="min-h-[48px] py-2.5 px-3 rounded-xl border border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-medium"
                     >
-                      Hard
+                      Hard [2]
                     </button>
                     <button
                       type="button"
                       onClick={() => handleRate(4)}
-                      className="py-2.5 px-3 rounded-xl border border-[#0D9488] text-[#0D9488] text-xs font-medium"
+                      className="min-h-[48px] py-2.5 px-3 rounded-xl border border-[#0D9488] text-[#0D9488] text-xs font-medium"
                     >
-                      Good
+                      Good [3]
                     </button>
                     <button
                       type="button"
                       onClick={() => handleRate(5)}
-                      className="py-2.5 px-3 rounded-xl bg-[#0D9488] text-white text-xs font-medium"
+                      className="min-h-[48px] py-2.5 px-3 rounded-xl bg-[#0D9488] text-white text-xs font-medium"
                     >
-                      Easy
+                      Easy [4]
                     </button>
                   </div>
                 )}

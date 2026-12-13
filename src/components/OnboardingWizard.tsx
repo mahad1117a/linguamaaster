@@ -90,7 +90,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#0B1120]">
+    <div className="min-h-dvh-safe flex flex-col bg-[#F8FAFC] dark:bg-[#0B1120]">
       <div className="flex-1 flex items-center justify-center p-4 sm:p-8">
         <div className="w-full max-w-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-10 shadow-sm">
         <div className="flex items-center justify-between gap-4 pb-6 border-b border-slate-200 dark:border-slate-800">
@@ -110,7 +110,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             <button
               type="button"
               onClick={() => onComplete(buildUpdatedProfile())}
-              className="text-[#1D4ED8] dark:text-blue-400 hover:underline font-medium"
+              className="min-h-[44px] px-2 text-[#1D4ED8] dark:text-blue-400 hover:underline font-medium"
             >
               Skip setup
             </button>
@@ -236,9 +236,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                   }`}
                 >
                   <div className="font-semibold text-slate-900 dark:text-white">
-                    Urdu + English Bilingual (<span className="font-urdu">اردو وضاحت</span>)
+                    Urdu + English Bilingual (<span className="font-urdu" lang="ur" dir="rtl">اردو وضاحت</span>)
                   </div>
-                  <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 font-urdu" dir="rtl">
+                  <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 font-urdu" lang="ur" dir="rtl">
                     انگریزی انٹرفیس کے ساتھ ہر سبق، تلفظ اور گرامر کی مکمل اردو وضاحت۔
                   </p>
                 </button>
@@ -257,16 +257,16 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 </p>
               </div>
               <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <Search className="w-4 h-4 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={langSearch}
                   onChange={(e) => setLangSearch(e.target.value)}
                   placeholder="Filter 15 supported languages (e.g. Arabic, German, Japanese)..."
-                  className="w-full pl-9 pr-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs focus:outline-none focus:ring-2 focus:ring-[#0D9488]"
+                  className="w-full ps-9 pe-4 py-2.5 min-h-[44px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs focus:outline-none focus:ring-2 focus:ring-[#0D9488]"
                 />
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto pr-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto pe-1">
                 {filteredLanguages.map((lang) => (
                   <button
                     key={lang.id}
@@ -387,7 +387,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                         <div className="text-sm font-medium text-slate-900 dark:text-white">
                           {opt.label}
                         </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 font-urdu" dir="rtl">
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-urdu" lang="ur" dir="rtl">
                           {opt.labelUr}
                         </div>
                       </div>
@@ -413,7 +413,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
             type="button"
             disabled={step === 1}
             onClick={() => setStep((s) => Math.max(1, s - 1))}
-            className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 flex items-center gap-2 whitespace-nowrap shrink-0"
+            className="px-4 py-2.5 min-h-[44px] rounded-lg border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 flex items-center gap-2 whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
             Back
@@ -424,7 +424,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <button
                 type="button"
                 onClick={() => onRunPlacementTest(buildUpdatedProfile())}
-                className="px-4 py-2 rounded-lg border border-[#1D4ED8] text-[#1D4ED8] dark:text-blue-400 dark:border-blue-500 text-sm font-medium hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap shrink-0"
+                className="px-4 py-2.5 min-h-[44px] rounded-lg border border-[#1D4ED8] text-[#1D4ED8] dark:text-blue-400 dark:border-blue-500 text-sm font-medium hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap shrink-0"
               >
                 Take Placement Test
               </button>
@@ -433,7 +433,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <button
                 type="button"
                 onClick={() => setStep((s) => Math.min(6, s + 1))}
-                className="px-5 py-2 rounded-lg bg-[#0F294A] hover:bg-[#173B69] text-white text-sm font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
+                className="px-5 py-2.5 min-h-[44px] rounded-lg bg-[#0F294A] hover:bg-[#173B69] text-white text-sm font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 Continue
                 <ArrowRight className="w-4 h-4" />
@@ -442,7 +442,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               <button
                 type="button"
                 onClick={() => onComplete(buildUpdatedProfile())}
-                className="px-5 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-sm font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
+                className="px-5 py-2.5 min-h-[44px] rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-sm font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 Open My Academy
                 <Check className="w-4 h-4" />

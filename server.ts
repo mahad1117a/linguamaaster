@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import multer from 'multer';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { AIService } from './server/ai/AIService.ts';
 import type { ExtractedDocument, ProviderKind } from './server/ai/AIProvider.ts';
 import { extractDocumentFromBuffer, sanitizeFileName } from './server/documents/extractor.ts';
@@ -1068,8 +1069,102 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    // Compress compressible static & JSON responses via Brotli/Gzip without extra runtime dependencies
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const acceptEncoding = String(req.headers['accept-encoding'] ?? '');
+      if (req.method !== 'GET' || req.path.startsWith('/api/tts')) {
+        next();
+        return;
+      }
+      const useBrotli = /\bbr\b/i.test(acceptEncoding);
+      const useGzip = !useBrotli && /\bgzip\b/i.test(acceptEncoding);
+      if (!useBrotli && !useGzip) {
+        next();
+        return;
+      }
+
+      const origEnd = res.end.bind(res);
+      const origWrite = res.write.bind(res);
+      const chunks: Buffer[] = [];
+      let bypassed = false;
+
+      const shouldCompress = () => {
+        if (res.getHeader('Content-Encoding')) return false;
+        const ct = String(res.getHeader('Content-Type') ?? '');
+        return /text|javascript|json|svg|xml|wasm|manifest/i.test(ct);
+      };
+
+      res.write = ((chunk: unknown, encodingOrCb?: unknown, cb?: unknown) => {
+        if (!bypassed) {
+          if (chunks.length === 0 && !shouldCompress()) {
+            bypassed = true;
+            return origWrite(chunk as never, encodingOrCb as never, cb as never);
+          }
+          if (chunk) {
+            chunks.push(
+              Buffer.isBuffer(chunk)
+                ? chunk
+                : Buffer.from(String(chunk), typeof encodingOrCb === 'string' ? (encodingOrCb as BufferEncoding) : 'utf8')
+            );
+          }
+          if (typeof encodingOrCb === 'function') (encodingOrCb as () => void)();
+          else if (typeof cb === 'function') (cb as () => void)();
+          return true;
+        }
+        return origWrite(chunk as never, encodingOrCb as never, cb as never);
+      }) as typeof res.write;
+
+      res.end = ((chunk?: unknown, encodingOrCb?: unknown, cb?: unknown) => {
+        if (bypassed || (!shouldCompress() && chunks.length === 0)) {
+          return origEnd(chunk as never, encodingOrCb as never, cb as never);
+        }
+        if (chunk) {
+          chunks.push(
+            Buffer.isBuffer(chunk)
+              ? chunk
+              : Buffer.from(String(chunk), typeof encodingOrCb === 'string' ? (encodingOrCb as BufferEncoding) : 'utf8')
+          );
+        }
+        const combined = Buffer.concat(chunks);
+        if (combined.byteLength < 512) {
+          return origEnd(combined, typeof cb === 'function' ? (cb as () => void) : undefined);
+        }
+        try {
+          const compressed = useBrotli
+            ? zlib.brotliCompressSync(combined, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+            : zlib.gzipSync(combined, { level: 6 });
+          res.removeHeader('Content-Length');
+          res.setHeader('Content-Encoding', useBrotli ? 'br' : 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          return origEnd(compressed, typeof cb === 'function' ? (cb as () => void) : undefined);
+        } catch {
+          return origEnd(combined, typeof cb === 'function' ? (cb as () => void) : undefined);
+        }
+      }) as typeof res.end;
+
+      next();
+    });
+
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        immutable: true,
+        maxAge: '1y',
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}data${path.sep}packs${path.sep}`) || filePath.includes(`${path.sep}vocab${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

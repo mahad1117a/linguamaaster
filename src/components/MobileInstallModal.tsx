@@ -1,5 +1,4 @@
 import React, { useState } from 'react';
-import JSZip from 'jszip';
 import {
   Check,
   Copy,
@@ -9,9 +8,12 @@ import {
   X,
 } from 'lucide-react';
 import { APP_VERSION } from '../constants/version';
-import { buildAndroidApkWrapperFiles } from '../data/androidApkWrapper';
 
 export async function downloadAndroidApkWrapperZip(appUrl: string): Promise<void> {
+  const [{ default: JSZip }, { buildAndroidApkWrapperFiles }] = await Promise.all([
+    import('jszip'),
+    import('../data/androidApkWrapper'),
+  ]);
   const zip = new JSZip();
   const files = buildAndroidApkWrapperFiles(appUrl);
   for (const file of files) {
@@ -72,7 +74,7 @@ export const MobileInstallModal: React.FC<MobileInstallModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 min-h-dvh"
       role="dialog"
       aria-modal="true"
       aria-labelledby="mobile-install-title"
@@ -94,7 +96,7 @@ export const MobileInstallModal: React.FC<MobileInstallModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close mobile install dialog"
-            className="p-1.5 rounded-lg hover:bg-white/15"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg hover:bg-white/15"
           >
             <X className="w-4 h-4" />
           </button>
@@ -121,7 +123,7 @@ export const MobileInstallModal: React.FC<MobileInstallModalProps> = ({
                     const ok = await onInstallPwa();
                     if (ok) onClose();
                   }}
-                  className="px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-semibold flex items-center gap-2"
+                  className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-semibold flex items-center gap-2"
                 >
                   <Download className="w-4 h-4" />
                   Install App on This Device
@@ -151,7 +153,7 @@ export const MobileInstallModal: React.FC<MobileInstallModalProps> = ({
                 type="button"
                 disabled={downloadingZip}
                 onClick={handleDownloadWrapper}
-                className="px-3.5 py-2 rounded-lg bg-[#0F294A] hover:bg-[#173B69] disabled:opacity-50 text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
+                className="min-h-[44px] px-3.5 py-2 rounded-lg bg-[#0F294A] hover:bg-[#173B69] disabled:opacity-50 text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 <FileArchive className="w-4 h-4" />
                 {downloadingZip ? 'Packaging ZIP...' : 'Download APK Wrapper Project (.zip)'}
@@ -159,7 +161,7 @@ export const MobileInstallModal: React.FC<MobileInstallModalProps> = ({
               <button
                 type="button"
                 onClick={handleCopyUrl}
-                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
                 {copiedUrl ? 'App URL Copied' : 'Copy App URL for PWABuilder'}

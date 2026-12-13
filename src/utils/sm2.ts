@@ -2,13 +2,22 @@ import type { LanguageId, RevisionHistoryEntry, RevisionItem } from '../types/ac
 import { getLocalDateKey } from './dateUtils';
 
 /**
- * Configurable SM-2-inspired Spaced Repetition Engine.
- * Initial intervals follow LinguaMaster curriculum guidance:
- * - First review: same day (0 days / +4 hours)
- * - Second review: next day (1 day)
- * - Third review: 3 days later
- * - Fourth review: 7 days later
- * - Further reviews: dynamic easeFactor scaling
+ * Returns UTC midnight ISO date string (`YYYY-MM-DD`) so timezone travel
+ * or Daylight Saving Time shifts never prematurely lock or duplicate due cards.
+ */
+export function normalizeReviewDateUtc(input?: string | Date | number): string {
+  if (input === undefined) {
+    return new Date().toISOString().slice(0, 10);
+  }
+  const d = input instanceof Date ? input : new Date(input);
+  if (!Number.isFinite(d.getTime())) {
+    return new Date().toISOString().slice(0, 10);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Configurable SM-2-inspired Spaced Repetition Engine with UTC-midnight date normalization.
  */
 export function scheduleNextReview(
   item: RevisionItem,
@@ -23,7 +32,6 @@ export function scheduleNextReview(
   let weakCount = item.weakCount || 0;
 
   if (quality < 3) {
-    // Bring incorrectly answered items back sooner
     repetitions = 0;
     intervalDays = 0;
     lapses += 1;
@@ -32,13 +40,13 @@ export function scheduleNextReview(
   } else {
     repetitions += 1;
     if (repetitions === 1) {
-      intervalDays = 0; // Same day follow-up
+      intervalDays = 0;
     } else if (repetitions === 2) {
-      intervalDays = 1; // Next day
+      intervalDays = 1;
     } else if (repetitions === 3) {
-      intervalDays = 3; // 3 days later
+      intervalDays = 3;
     } else if (repetitions === 4) {
-      intervalDays = 7; // 7 days later
+      intervalDays = 7;
     } else {
       intervalDays = Math.max(8, Math.round(intervalDays * easeFactor));
     }
@@ -50,9 +58,15 @@ export function scheduleNextReview(
   const delayMs =
     intervalDays === 0
       ? quality < 3
-        ? 5 * 60 * 1000 // 5 minutes for missed items
-        : 4 * 60 * 60 * 1000 // 4 hours same-day review
+        ? 5 * 60 * 1000
+        : 4 * 60 * 60 * 1000
       : intervalDays * 24 * 60 * 60 * 1000;
+
+  // Normalize multi-day due dates to UTC midnight boundary while keeping same-day timestamps exact
+  const nextInstant = new Date(nowMs + delayMs);
+  const nextUtcDate = normalizeReviewDateUtc(nextInstant);
+  const nextReviewAt =
+    intervalDays >= 1 ? `${nextUtcDate}T00:00:00.000Z` : nextInstant.toISOString();
 
   return {
     ...item,
@@ -63,7 +77,8 @@ export function scheduleNextReview(
     weakCount,
     lastResponseMs: responseMs,
     lastReviewedAt: new Date(nowMs).toISOString(),
-    nextReviewAt: new Date(nowMs + delayMs).toISOString(),
+    nextReviewAt,
+    nextReviewDate: nextUtcDate,
   };
 }
 
@@ -77,6 +92,7 @@ export function createInitialRevisionItem(params: {
   example: string;
   isMistake?: boolean;
 }): RevisionItem {
+  const nowIso = new Date().toISOString();
   return {
     id: params.id,
     languageId: params.languageId,
@@ -91,13 +107,20 @@ export function createInitialRevisionItem(params: {
     lapses: params.isMistake ? 1 : 0,
     weakCount: params.isMistake ? 1 : 0,
     lastResponseMs: 0,
-    nextReviewAt: new Date().toISOString(),
+    nextReviewAt: nowIso,
+    nextReviewDate: normalizeReviewDateUtc(nowIso),
   };
 }
 
 export function isDueForReview(item: RevisionItem, nowMs = Date.now()): boolean {
   const ts = new Date(item.nextReviewAt).getTime();
-  return Number.isFinite(ts) ? ts <= nowMs : true;
+  if (!Number.isFinite(ts)) return true;
+  if (item.intervalDays >= 1) {
+    const dueUtcDay = item.nextReviewDate ?? normalizeReviewDateUtc(ts);
+    const todayUtcDay = normalizeReviewDateUtc(nowMs);
+    return dueUtcDay <= todayUtcDay;
+  }
+  return ts <= nowMs;
 }
 
 export function classifyRevisionQueue(
@@ -106,6 +129,15 @@ export function classifyRevisionQueue(
 ): 'overdue' | 'today' | 'upcoming' {
   const nextTs = new Date(item.nextReviewAt).getTime();
   if (!Number.isFinite(nextTs)) return 'today';
+
+  if (item.intervalDays >= 1) {
+    const dueUtcDay = item.nextReviewDate ?? normalizeReviewDateUtc(nextTs);
+    const todayUtcDay = normalizeReviewDateUtc(now);
+    if (dueUtcDay > todayUtcDay) return 'upcoming';
+    if (dueUtcDay < todayUtcDay) return 'overdue';
+    return 'today';
+  }
+
   const nowMs = now.getTime();
   if (nextTs > nowMs) return 'upcoming';
 
@@ -113,6 +145,10 @@ export function classifyRevisionQueue(
   const todayDay = getLocalDateKey(now);
   if (scheduledDay < todayDay) return 'overdue';
   return 'today';
+}
+
+export function isHardCard(item: RevisionItem): boolean {
+  return item.easeFactor < 2.1 || item.weakCount > 0 || item.lapses > 0;
 }
 
 export function deduplicateRevisions(items: RevisionItem[]): RevisionItem[] {

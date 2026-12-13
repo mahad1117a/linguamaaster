@@ -244,3 +244,7 @@ export function getCurriculumCompleteness(languageId: LanguageId): CurriculumCom
       practiceCount,
   };
 }
+
+import { registerSyncCoreVocabProvider } from './vocabLoader';
+registerSyncCoreVocabProvider(getVocabularyForLanguage);
+

@@ -1,5 +1,4 @@
-import React, { useState } from 'react';
-import JSZip from 'jszip';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -19,10 +18,9 @@ import {
   Upload,
 } from 'lucide-react';
 import { APP_VERSION } from '../constants/version';
-import { KOTLIN_BLUEPRINT_FILES } from '../data/kotlinBlueprint';
+import type { KotlinSourceFile } from '../data/kotlinBlueprint';
 import { LANGUAGE_CATALOG } from '../data/languages';
 import { loadVocabularyPack, removeVocabularyPackFromCache } from '../data/vocabLoader';
-import { downloadAndroidApkWrapperZip } from './MobileInstallModal';
 import type {
   AppBackupPayload,
   CustomCurriculumPack,
@@ -36,8 +34,8 @@ import type {
 } from '../types/academy';
 import { getLocalDateKey } from '../utils/dateUtils';
 import {
-  CURRENT_STATE_SCHEMA_VERSION,
-  validateBackupPayload,
+  createSignedBackupPayload,
+  validateBackupPayloadWithChecksum,
   validateCustomPackJSON,
 } from '../utils/indexedDbStore';
 import { computeRevisionAccuracy } from '../utils/sm2';
@@ -77,12 +75,22 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
   onReopenOnboarding,
 }) => {
   const [subTab, setSubTab] = useState<'progress' | 'packs' | 'kotlin' | 'backup'>('progress');
+  const [kotlinFiles, setKotlinFiles] = useState<KotlinSourceFile[]>([]);
   const [selectedKtIdx, setSelectedKtIdx] = useState(0);
   const [copiedKt, setCopiedKt] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<AppBackupPayload | null>(null);
+  const [restoreChecksumNote, setRestoreChecksumNote] = useState<string | null>(null);
   const [busyPackId, setBusyPackId] = useState<LanguageId | null>(null);
+
+  useEffect(() => {
+    if (subTab === 'kotlin' && kotlinFiles.length === 0) {
+      import('../data/kotlinBlueprint')
+        .then((mod) => setKotlinFiles(mod.KOTLIN_BLUEPRINT_FILES))
+        .catch(() => {});
+    }
+  }, [subTab, kotlinFiles.length]);
 
   const handleDownloadPack = async (languageId: LanguageId, englishName: string) => {
     setBusyPackId(languageId);
@@ -157,10 +165,8 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
     .filter((p) => p.status === 'downloaded')
     .reduce((acc, p) => acc + p.sizeKb, 0);
 
-  const handleExportBackup = () => {
-    const payload: AppBackupPayload = {
-      schemaVersion: CURRENT_STATE_SCHEMA_VERSION,
-      exportedAt: new Date().toISOString(),
+  const handleExportBackup = async () => {
+    const payload = await createSignedBackupPayload({
       profile,
       revisions,
       revisionHistory,
@@ -168,7 +174,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
       dailyStats,
       packStatuses,
       customPacks,
-    };
+    });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -177,7 +183,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
     a.click();
     URL.revokeObjectURL(url);
     onBackupExported?.();
-    setStatusNote('Backup JSON exported successfully.');
+    setStatusNote('Backup JSON exported with SHA-256 integrity checksum.');
   };
 
   const handleImportPackFile = async (file: File | undefined) => {
@@ -202,18 +208,36 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
     if (!file) return;
     try {
       const text = await file.text();
-      const res = validateBackupPayload(text);
+      const res = await validateBackupPayloadWithChecksum(text);
       if (!res.valid || !res.payload) {
         setStatusNote(res.error ?? 'Invalid backup file.');
         return;
       }
+      setRestoreChecksumNote(
+        res.checksumVerified
+          ? 'SHA-256 integrity checksum verified.'
+          : 'Legacy V7 backup validated (migrated cleanly to V8 schema).'
+      );
       setPendingRestore(res.payload);
     } catch {
       setStatusNote('Unable to read the selected backup JSON file.');
     }
   };
 
+  const handleDownloadApkWrapper = async () => {
+    const { downloadAndroidApkWrapperZip } = await import('./MobileInstallModal');
+    const origin =
+      typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
+        ? window.location.origin
+        : 'https://ais-pre-y6pj3sct6jgf5i2a5yms4b-991338881939.asia-southeast1.run.app';
+    await downloadAndroidApkWrapperZip(origin);
+  };
+
   const handleDownloadKotlinZip = async () => {
+    const [{ default: JSZip }, { KOTLIN_BLUEPRINT_FILES }] = await Promise.all([
+      import('jszip'),
+      import('../data/kotlinBlueprint'),
+    ]);
     const zip = new JSZip();
     for (const file of KOTLIN_BLUEPRINT_FILES) {
       zip.file(file.path, file.content);
@@ -231,7 +255,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const activeKtFile = KOTLIN_BLUEPRINT_FILES[selectedKtIdx] ?? KOTLIN_BLUEPRINT_FILES[0];
+  const activeKtFile = kotlinFiles[selectedKtIdx] ?? kotlinFiles[0];
 
   return (
     <div className="space-y-6">
@@ -247,7 +271,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setSubTab(tab.id)}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
+              className={`min-h-[44px] px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 ${
                 subTab === tab.id
                   ? 'bg-white dark:bg-slate-800 text-[#0F294A] dark:text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400'
@@ -261,7 +285,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
         <button
           type="button"
           onClick={() => window.print()}
-          className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1.5"
+          className="min-h-[44px] px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1.5"
         >
           <Printer className="w-3.5 h-3.5" />
           Print / Save PDF Report
@@ -288,7 +312,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                   type="text"
                   value={profile.name}
                   onChange={(e) => onUpdateProfile({ ...profile, name: e.target.value })}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                 />
               </div>
               <div>
@@ -297,7 +321,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onUpdateProfile({ ...profile, explanationLang: 'en' })}
-                    className={`py-2 rounded-lg border text-xs font-medium ${
+                    className={`min-h-[44px] py-2 rounded-lg border text-xs font-medium ${
                       profile.explanationLang === 'en'
                         ? 'border-[#0D9488] bg-[#0D9488]/10 text-[#0D9488]'
                         : 'border-slate-200 dark:border-slate-700'
@@ -308,7 +332,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onUpdateProfile({ ...profile, explanationLang: 'ur' })}
-                    className={`py-2 rounded-lg border text-xs font-medium ${
+                    className={`min-h-[44px] py-2 rounded-lg border text-xs font-medium ${
                       profile.explanationLang === 'ur'
                         ? 'border-[#0D9488] bg-[#0D9488]/10 text-[#0D9488]'
                         : 'border-slate-200 dark:border-slate-700'
@@ -328,7 +352,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                       dailyGoalMinutes: Number(e.target.value) as UserProfile['dailyGoalMinutes'],
                     })
                   }
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                 >
                   {[10, 20, 30, 45, 60].map((m) => (
                     <option key={m} value={m}>
@@ -347,7 +371,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                       theme: profile.theme === 'light' ? 'dark' : 'light',
                     })
                   }
-                  className="px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1.5"
+                  className="min-h-[44px] px-3.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center gap-1.5"
                 >
                   {profile.theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
                   {profile.theme === 'light' ? 'Switch to Dark' : 'Switch to Light'}
@@ -356,7 +380,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
               <button
                 type="button"
                 onClick={onReopenOnboarding}
-                className="w-full py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5"
+                className="w-full min-h-[44px] py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Re-run Onboarding Wizard
@@ -502,7 +526,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
               </p>
             </div>
 
-            <label className="px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium cursor-pointer flex items-center gap-1.5">
+            <label className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium cursor-pointer flex items-center gap-1.5">
               <Upload className="w-3.5 h-3.5" />
               Import Validated JSON Pack
               <input
@@ -539,7 +563,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                         type="button"
                         disabled={busyPackId === lang.id}
                         onClick={() => handleDownloadPack(lang.id, lang.englishName)}
-                        className="px-3 py-1.5 rounded-lg bg-[#0D9488] disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1"
+                        className="min-h-[44px] px-3 py-1.5 rounded-lg bg-[#0D9488] disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1"
                       >
                         <Download className="w-3.5 h-3.5" />
                         {busyPackId === lang.id ? 'Downloading...' : 'Download'}
@@ -551,7 +575,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                           type="button"
                           disabled={busyPackId === lang.id}
                           onClick={() => onUpdatePackStatus(lang.id, 'paused', 60)}
-                          className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs flex items-center gap-1"
+                          className="min-h-[44px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs flex items-center gap-1"
                         >
                           <Pause className="w-3.5 h-3.5" />
                           Pause Update
@@ -560,7 +584,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                           type="button"
                           disabled={busyPackId === lang.id}
                           onClick={() => handleRemovePack(lang.id, lang.englishName)}
-                          className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 text-xs"
+                          className="min-h-[44px] px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 text-xs"
                         >
                           Remove
                         </button>
@@ -571,7 +595,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                         type="button"
                         disabled={busyPackId === lang.id}
                         onClick={() => handleDownloadPack(lang.id, lang.englishName)}
-                        className="px-3 py-1.5 rounded-lg bg-[#1D4ED8] disabled:opacity-50 text-white text-xs flex items-center gap-1"
+                        className="min-h-[44px] px-3 py-1.5 rounded-lg bg-[#1D4ED8] disabled:opacity-50 text-white text-xs flex items-center gap-1"
                       >
                         <Play className="w-3.5 h-3.5" />
                         {busyPackId === lang.id ? 'Resuming...' : 'Resume'}
@@ -601,14 +625,8 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  const origin =
-                    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
-                      ? window.location.origin
-                      : 'https://ais-pre-y6pj3sct6jgf5i2a5yms4b-991338881939.asia-southeast1.run.app';
-                  downloadAndroidApkWrapperZip(origin);
-                }}
-                className="px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
+                onClick={handleDownloadApkWrapper}
+                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 <FileArchive className="w-4 h-4" />
                 Download APK Wrapper (.zip)
@@ -616,7 +634,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
               <button
                 type="button"
                 onClick={handleDownloadKotlinZip}
-                className="px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
+                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 <Download className="w-4 h-4" />
                 Download Kotlin Project (.zip)
@@ -625,8 +643,8 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div className="lg:col-span-4 space-y-2 max-h-[420px] overflow-y-auto pr-1">
-              {KOTLIN_BLUEPRINT_FILES.map((file, idx) => (
+            <div className="lg:col-span-4 space-y-2 max-h-[420px] overflow-y-auto pe-1">
+              {kotlinFiles.map((file, idx) => (
                 <button
                   key={file.path}
                   type="button"
@@ -634,7 +652,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                     setSelectedKtIdx(idx);
                     setCopiedKt(false);
                   }}
-                  className={`w-full p-3 rounded-xl border text-left transition-colors ${
+                  className={`w-full min-h-[44px] p-3 rounded-xl border text-start transition-colors ${
                     selectedKtIdx === idx
                       ? 'border-[#0D9488] bg-[#0D9488]/10'
                       : 'border-slate-200 dark:border-slate-800'
@@ -651,22 +669,24 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
             <div className="lg:col-span-8 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
               <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                 <span className="text-xs font-mono text-slate-700 dark:text-slate-300 truncate">
-                  {activeKtFile.path}
+                  {activeKtFile ? activeKtFile.path : 'Loading Kotlin blueprint...'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(activeKtFile.content)?.catch(() => {});
-                    setCopiedKt(true);
-                  }}
-                  className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-xs flex items-center gap-1"
-                >
-                  {copiedKt ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedKt ? 'Copied' : 'Copy'}
-                </button>
+                {activeKtFile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(activeKtFile.content)?.catch(() => {});
+                      setCopiedKt(true);
+                    }}
+                    className="min-h-[44px] px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-xs flex items-center gap-1"
+                  >
+                    {copiedKt ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedKt ? 'Copied' : 'Copy'}
+                  </button>
+                )}
               </div>
               <pre className="p-4 text-xs font-mono overflow-x-auto max-h-[420px] bg-slate-950 text-slate-100 leading-relaxed">
-                {activeKtFile.content}
+                {activeKtFile ? activeKtFile.content : '// Loading Kotlin files...'}
               </pre>
             </div>
           </div>
@@ -703,6 +723,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                 Restoring backup for <strong>{pendingRestore.profile.name}</strong> (Schema v
                 {pendingRestore.schemaVersion}, {pendingRestore.revisions.length} SM-2 cards,{' '}
                 {pendingRestore.dailyStats.length} study days) will replace your current local progress.
+                {restoreChecksumNote ? ` (${restoreChecksumNote})` : ''}
               </p>
               <div className="flex items-center gap-2">
                 <button
@@ -710,16 +731,20 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                   onClick={() => {
                     onRestoreBackup(pendingRestore);
                     setPendingRestore(null);
+                    setRestoreChecksumNote(null);
                     setStatusNote('Learner profile and revision history restored.');
                   }}
-                  className="px-4 py-1.5 rounded-lg bg-[#0F294A] text-white font-medium"
+                  className="min-h-[44px] px-4 py-1.5 rounded-lg bg-[#0F294A] text-white font-medium"
                 >
                   Confirm Restore Backup
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPendingRestore(null)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                  onClick={() => {
+                    setPendingRestore(null);
+                    setRestoreChecksumNote(null);
+                  }}
+                  className="min-h-[44px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
                 >
                   Cancel
                 </button>
@@ -731,13 +756,13 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
             <button
               type="button"
               onClick={handleExportBackup}
-              className="px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium flex items-center gap-2"
+              className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium flex items-center gap-2"
             >
               <Download className="w-4 h-4" />
               Export Backup JSON
             </button>
 
-            <label className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer flex items-center gap-2">
+            <label className="min-h-[44px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer flex items-center gap-2">
               <Upload className="w-4 h-4" />
               Restore from Backup JSON
               <input
@@ -755,7 +780,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmReset(true)}
-                className="px-4 py-2 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 text-xs font-medium flex items-center gap-2"
+                className="min-h-[44px] px-4 py-2 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-600 text-xs font-medium flex items-center gap-2"
               >
                 <Trash2 className="w-4 h-4" />
                 Delete All Progress
@@ -769,14 +794,14 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
                     setConfirmReset(false);
                     setStatusNote('All local progress has been reset.');
                   }}
-                  className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-medium"
+                  className="min-h-[44px] px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-medium"
                 >
                   Confirm Delete All
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmReset(false)}
-                  className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs"
+                  className="min-h-[44px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs"
                 >
                   Cancel
                 </button>

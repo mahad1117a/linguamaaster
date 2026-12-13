@@ -1,116 +1,105 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { CustomCurriculumPack, LanguageId, VocabularyEntry } from '../types/academy';
-import { getVocabularyForLanguage } from './curriculumIndex';
+import type {
+  CEFRLevel,
+  CustomCurriculumPack,
+  LanguageId,
+  VocabularyEntry,
+} from '../types/academy';
+import {
+  purgeCachedLanguagePack,
+  purgeLanguagePacksByLang,
+  readCachedLanguagePack,
+  writeCachedLanguagePack,
+} from '../utils/indexedDbStore';
 
 interface VocabPackFile {
   schemaVersion: number;
   languageId: LanguageId;
+  cefrLevel?: CEFRLevel;
   count: number;
-  vocabulary: VocabularyEntry[];
-}
-
-interface StoredVocabRecord {
-  schemaVersion: number;
   vocabulary: VocabularyEntry[];
 }
 
 export const PACK_SCHEMA_VERSION = 3;
 const MIN_FULL_PACK_COUNT = 2000;
+const CEFR_ORDER: CEFRLevel[] = ['A1', 'A2', 'B1', 'B2'];
 
 const memoryPackCache = new Map<LanguageId, VocabularyEntry[]>();
+const memoryLevelCache = new Map<string, VocabularyEntry[]>();
 const inFlightRequests = new Map<LanguageId, Promise<VocabularyEntry[]>>();
+const inFlightLevelRequests = new Map<string, Promise<VocabularyEntry[]>>();
 
-const IDB_NAME = 'linguamaster_vocab_packs_v4';
-const IDB_STORE = 'packs';
+let syncCoreVocabProvider:
+  | ((languageId: LanguageId, customPacks?: CustomCurriculumPack[]) => VocabularyEntry[])
+  | null = null;
 
-function openVocabDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('IndexedDB unavailable'));
-      return;
-    }
-    const req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('Failed to open vocab DB'));
-  });
+export function registerSyncCoreVocabProvider(
+  fn: (languageId: LanguageId, customPacks?: CustomCurriculumPack[]) => VocabularyEntry[]
+): void {
+  syncCoreVocabProvider = fn;
 }
 
-async function readPackFromIdb(languageId: LanguageId): Promise<VocabularyEntry[] | null> {
-  try {
-    const db = await openVocabDB();
-    return await new Promise<VocabularyEntry[] | null>((resolve) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const store = tx.objectStore(IDB_STORE);
-      const req = store.get(languageId);
-      req.onsuccess = () => {
-        const val = req.result as StoredVocabRecord | VocabularyEntry[] | undefined;
-        if (
-          val &&
-          !Array.isArray(val) &&
-          typeof val === 'object' &&
-          val.schemaVersion === PACK_SCHEMA_VERSION &&
-          Array.isArray(val.vocabulary) &&
-          val.vocabulary.length >= MIN_FULL_PACK_COUNT &&
-          val.vocabulary.every((item) => item?.languageId === languageId)
-        ) {
-          resolve(val.vocabulary);
-        } else {
-          resolve(null);
-        }
-      };
-      req.onerror = () => resolve(null);
-    });
-  } catch {
-    return null;
-  }
+function getLevelCacheKey(languageId: LanguageId, level: CEFRLevel): string {
+  return `${languageId}_${level}_v${PACK_SCHEMA_VERSION}`;
 }
 
-async function writePackToIdb(languageId: LanguageId, entries: VocabularyEntry[]): Promise<void> {
-  try {
-    const db = await openVocabDB();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      const record: StoredVocabRecord = {
-        schemaVersion: PACK_SCHEMA_VERSION,
-        vocabulary: entries,
-      };
-      const req = store.put(record, languageId);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-    });
-  } catch {
-    // Ignore storage quota / test-env errors
+function validateVocabEntries(
+  entries: unknown,
+  languageId: LanguageId
+): VocabularyEntry[] | null {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const valid = entries.filter(
+    (item): item is VocabularyEntry =>
+      Boolean(
+        item &&
+          typeof item === 'object' &&
+          (item as VocabularyEntry).languageId === languageId &&
+          typeof (item as VocabularyEntry).word === 'string' &&
+          (item as VocabularyEntry).word.length > 0 &&
+          typeof (item as VocabularyEntry).meaningEn === 'string'
+      )
+  );
+  return valid.length === entries.length ? valid : null;
+}
+
+function scheduleIdle(cb: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const win = window as unknown as {
+    requestIdleCallback?: (fn: () => void, opts?: { timeout: number }) => number;
+    cancelIdleCallback?: (id: number) => void;
+  };
+  if (typeof win.requestIdleCallback === 'function') {
+    const id = win.requestIdleCallback(cb, { timeout: 1500 });
+    return () => win.cancelIdleCallback?.(id);
   }
+  const timer = window.setTimeout(cb, 250);
+  return () => window.clearTimeout(timer);
 }
 
 export async function removeVocabularyPackFromCache(languageId: LanguageId): Promise<void> {
   memoryPackCache.delete(languageId);
-  try {
-    const db = await openVocabDB();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      const req = store.delete(languageId);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-    });
-  } catch {
-    // ignore
+  for (const lvl of CEFR_ORDER) {
+    memoryLevelCache.delete(getLevelCacheKey(languageId, lvl));
   }
+  await purgeLanguagePacksByLang(languageId);
 }
 
 export function getCachedVocabularyPack(languageId: LanguageId): VocabularyEntry[] {
-  return memoryPackCache.get(languageId) ?? [];
+  const full = memoryPackCache.get(languageId);
+  if (full && full.length > 0) return full;
+
+  const combined: VocabularyEntry[] = [];
+  for (const lvl of CEFR_ORDER) {
+    const part = memoryLevelCache.get(getLevelCacheKey(languageId, lvl));
+    if (part) combined.push(...part);
+  }
+  return combined;
 }
 
-async function fetchPackJson(url: string, languageId: LanguageId): Promise<VocabularyEntry[] | null> {
+async function fetchPackJson(
+  url: string,
+  languageId: LanguageId
+): Promise<VocabularyEntry[] | null> {
   const resp = await fetch(url, { cache: 'no-store' });
   if (!resp.ok) {
     return null;
@@ -120,14 +109,80 @@ async function fetchPackJson(url: string, languageId: LanguageId): Promise<Vocab
     return null;
   }
   const data = (await resp.json().catch(() => null)) as Partial<VocabPackFile> | null;
-  if (!data || data.languageId !== languageId || !Array.isArray(data.vocabulary)) {
+  if (
+    !data ||
+    data.schemaVersion !== PACK_SCHEMA_VERSION ||
+    data.languageId !== languageId ||
+    !Array.isArray(data.vocabulary)
+  ) {
     return null;
   }
-  const isolated = data.vocabulary.filter(
-    (item): item is VocabularyEntry =>
-      Boolean(item && typeof item === 'object' && item.languageId === languageId && item.word)
-  );
-  return isolated.length > 0 ? isolated : null;
+  return validateVocabEntries(data.vocabulary, languageId);
+}
+
+/**
+ * Fetches and validates a single CEFR level pack (`/data/packs/{lang}/{level}.json`),
+ * persisting it in IndexedDB `cached_packs` keyed by `${lang}_${level}_v${PACK_SCHEMA_VERSION}`.
+ */
+export async function loadLevelVocabularyPack(
+  languageId: LanguageId,
+  level: CEFRLevel,
+  forceRefresh = false
+): Promise<VocabularyEntry[]> {
+  const cacheKey = getLevelCacheKey(languageId, level);
+  if (!forceRefresh && memoryLevelCache.has(cacheKey)) {
+    return memoryLevelCache.get(cacheKey)!;
+  }
+  if (!forceRefresh && inFlightLevelRequests.has(cacheKey)) {
+    return inFlightLevelRequests.get(cacheKey)!;
+  }
+
+  const task = (async () => {
+    if (!forceRefresh) {
+      const cached = await readCachedLanguagePack(cacheKey);
+      if (cached && cached.schemaVersion === PACK_SCHEMA_VERSION && cached.lang === languageId) {
+        const validated = validateVocabEntries(cached.vocabulary, languageId);
+        if (validated) {
+          memoryLevelCache.set(cacheKey, validated);
+          return validated;
+        }
+        // Corrupted IndexedDB pack -> purge cleanly and re-fetch
+        await purgeCachedLanguagePack(cacheKey);
+      }
+    }
+
+    if (typeof fetch !== 'function') {
+      return [];
+    }
+
+    try {
+      const entries = await fetchPackJson(
+        `/data/packs/${languageId}/${level.toLowerCase()}.json?v=${PACK_SCHEMA_VERSION}`,
+        languageId
+      );
+      if (!entries) return [];
+
+      memoryLevelCache.set(cacheKey, entries);
+      await writeCachedLanguagePack(
+        {
+          packKey: cacheKey,
+          lang: languageId,
+          level,
+          schemaVersion: PACK_SCHEMA_VERSION,
+          vocabulary: entries,
+        },
+        languageId
+      );
+      return entries;
+    } catch {
+      return [];
+    } finally {
+      inFlightLevelRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightLevelRequests.set(cacheKey, task);
+  return task;
 }
 
 /**
@@ -148,12 +203,22 @@ export async function loadVocabularyPack(
     return inFlightRequests.get(languageId)!;
   }
 
+  const fullKey = `${languageId}_ALL_v${PACK_SCHEMA_VERSION}`;
   const task = (async () => {
     if (!forceRefresh) {
-      const cached = await readPackFromIdb(languageId);
-      if (cached && cached.length >= MIN_FULL_PACK_COUNT) {
-        memoryPackCache.set(languageId, cached);
-        return cached;
+      const cached = await readCachedLanguagePack(fullKey);
+      if (
+        cached &&
+        cached.schemaVersion === PACK_SCHEMA_VERSION &&
+        cached.lang === languageId &&
+        cached.vocabulary.length >= MIN_FULL_PACK_COUNT
+      ) {
+        const validated = validateVocabEntries(cached.vocabulary, languageId);
+        if (validated) {
+          memoryPackCache.set(languageId, validated);
+          return validated;
+        }
+        await purgeCachedLanguagePack(fullKey);
       }
     }
 
@@ -173,7 +238,16 @@ export async function loadVocabularyPack(
         return [];
       }
       memoryPackCache.set(languageId, isolated);
-      await writePackToIdb(languageId, isolated);
+      await writeCachedLanguagePack(
+        {
+          packKey: fullKey,
+          lang: languageId,
+          level: 'ALL',
+          schemaVersion: PACK_SCHEMA_VERSION,
+          vocabulary: isolated,
+        },
+        languageId
+      );
       return isolated;
     } catch {
       return [];
@@ -187,17 +261,25 @@ export async function loadVocabularyPack(
 }
 
 /**
- * Merges curated core entries + custom imported packs + loaded 2,300+ dictionary pack
+ * Merges curated core entries + custom imported packs + loaded dictionary entries
  * strictly for `languageId`, deduplicating by lowercased word so enriched curated entries win.
  */
 export function mergeIsolatedVocabulary(
   languageId: LanguageId,
   customPacks: CustomCurriculumPack[],
-  packEntries: VocabularyEntry[]
+  packEntries: VocabularyEntry[],
+  coreEntriesOverride?: VocabularyEntry[]
 ): VocabularyEntry[] {
-  const core = getVocabularyForLanguage(languageId, customPacks).filter(
-    (entry) => entry.languageId === languageId
-  );
+  const coreRaw =
+    coreEntriesOverride ??
+    (syncCoreVocabProvider ? syncCoreVocabProvider(languageId, customPacks) : []);
+
+  const customImported = customPacks
+    .filter((p) => p.languageId === languageId)
+    .flatMap((p) => p.vocabulary)
+    .filter((entry) => entry.languageId === languageId);
+
+  const core = [...coreRaw, ...customImported].filter((entry) => entry.languageId === languageId);
   const isolatedPack = packEntries.filter((entry) => entry.languageId === languageId);
 
   const seenIds = new Set<string>();
@@ -224,9 +306,13 @@ export function mergeIsolatedVocabulary(
   return merged;
 }
 
+const EMPTY_CUSTOM_PACKS: CustomCurriculumPack[] = [];
+
 export function useLanguageVocabulary(
   languageId: LanguageId,
-  customPacks: CustomCurriculumPack[] = []
+  customPacks: CustomCurriculumPack[] = EMPTY_CUSTOM_PACKS,
+  activeLevel: CEFRLevel = 'A1',
+  levelProgressPct = 0
 ): {
   vocabulary: VocabularyEntry[];
   packLoaded: boolean;
@@ -234,6 +320,12 @@ export function useLanguageVocabulary(
   packError: string | null;
   reloadPack: () => void;
 } {
+  const syncCore = useMemo(
+    () => (syncCoreVocabProvider ? syncCoreVocabProvider(languageId, customPacks) : null),
+    [languageId, customPacks]
+  );
+  const [asyncCoreEntries, setAsyncCoreEntries] = useState<VocabularyEntry[]>([]);
+  const coreEntries = syncCore ?? asyncCoreEntries;
   const [packEntries, setPackEntries] = useState<VocabularyEntry[]>(() =>
     getCachedVocabularyPack(languageId)
   );
@@ -245,50 +337,103 @@ export function useLanguageVocabulary(
 
   const reloadPack = useCallback(() => {
     memoryPackCache.delete(languageId);
+    for (const lvl of CEFR_ORDER) {
+      memoryLevelCache.delete(getLevelCacheKey(languageId, lvl));
+    }
     setReloadNonce((n) => n + 1);
   }, [languageId]);
 
   useEffect(() => {
+    if (syncCore !== null) return;
     let cancelled = false;
+    import('./asyncCurriculumLoader')
+      .then((m) => m.loadCoreVocabularyOnly(languageId, customPacks))
+      .then((entries) => {
+        if (!cancelled) setAsyncCoreEntries(entries);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [languageId, customPacks, syncCore]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let cancelIdle: (() => void) | null = null;
     const force = reloadNonce > 0;
-    const cached = !force ? getCachedVocabularyPack(languageId) : [];
-    if (cached.length >= MIN_FULL_PACK_COUNT) {
-      setPackEntries(cached);
+
+    const cachedFull = !force ? memoryPackCache.get(languageId) : undefined;
+    if (cachedFull && cachedFull.length >= MIN_FULL_PACK_COUNT) {
+      setPackEntries(cachedFull);
       setLoadingPack(false);
       setPackError(null);
-      return () => {
-        cancelled = true;
-      };
+      return;
     }
 
-    setPackEntries(cached);
     setLoadingPack(true);
     setPackError(null);
-    loadVocabularyPack(languageId, force)
-      .then((entries) => {
-        if (!cancelled) {
-          setPackEntries(entries);
-          setLoadingPack(false);
-          if (entries.length === 0) {
-            setPackError('Full offline dictionary could not be loaded yet. Click Retry to fetch the 2,300-word pack.');
-          }
+
+    // Phase 1: Fetch active CEFR level first for minimal boot payload
+    loadLevelVocabularyPack(languageId, activeLevel, force)
+      .then((levelEntries) => {
+        if (cancelled) return;
+        if (levelEntries.length > 0) {
+          setPackEntries(levelEntries);
         }
+
+        // Prefetch next CEFR level immediately if progress > 75%
+        const curIdx = CEFR_ORDER.indexOf(activeLevel);
+        const nextLevel = curIdx >= 0 && curIdx < CEFR_ORDER.length - 1 ? CEFR_ORDER[curIdx + 1] : null;
+        if (nextLevel && levelProgressPct >= 75) {
+          void loadLevelVocabularyPack(languageId, nextLevel, false);
+        }
+
+        // Phase 2: On idle, hydrate full 2,300-word pack so A-Z & cross-level browsing stays instant
+        cancelIdle = scheduleIdle(() => {
+          if (cancelled) return;
+          loadVocabularyPack(languageId, force)
+            .then((fullEntries) => {
+              if (!cancelled) {
+                if (fullEntries.length > 0) {
+                  setPackEntries(fullEntries);
+                } else if (levelEntries.length === 0) {
+                  setPackError(
+                    'Full offline dictionary could not be loaded yet. Click Retry to fetch the 2,300-word pack.'
+                  );
+                }
+                setLoadingPack(false);
+              }
+            })
+            .catch(() => {
+              if (!cancelled) {
+                setLoadingPack(false);
+                if (levelEntries.length === 0) {
+                  setPackError(
+                    'Full offline dictionary could not be loaded yet. Click Retry to fetch the 2,300-word pack.'
+                  );
+                }
+              }
+            });
+        });
       })
       .catch(() => {
         if (!cancelled) {
           setLoadingPack(false);
-          setPackError('Full offline dictionary could not be loaded yet. Click Retry to fetch the 2,300-word pack.');
+          setPackError(
+            'Full offline dictionary could not be loaded yet. Click Retry to fetch the 2,300-word pack.'
+          );
         }
       });
 
     return () => {
       cancelled = true;
+      cancelIdle?.();
     };
-  }, [languageId, reloadNonce]);
+  }, [languageId, activeLevel, levelProgressPct, reloadNonce]);
 
   const vocabulary = useMemo(
-    () => mergeIsolatedVocabulary(languageId, customPacks, packEntries),
-    [languageId, customPacks, packEntries]
+    () => mergeIsolatedVocabulary(languageId, customPacks, packEntries, coreEntries),
+    [languageId, customPacks, packEntries, coreEntries]
   );
 
   return {

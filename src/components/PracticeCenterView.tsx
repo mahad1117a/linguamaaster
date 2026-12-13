@@ -895,9 +895,9 @@ export const PracticeCenterView: React.FC<PracticeCenterViewProps> = ({
       <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 border-t-4 border-t-[#0D9488] rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+            <h1 className="text-lg font-semibold text-slate-900 dark:text-white">
               Practice &amp; Testing Center — {lang.englishName}
-            </h2>
+            </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               All 15 exercise formats, live {vocabPack.length.toLocaleString()}-word quiz generator, placement check, and CEFR exams.
             </p>
@@ -912,7 +912,7 @@ export const PracticeCenterView: React.FC<PracticeCenterViewProps> = ({
           <button
             type="button"
             onClick={() => resetSession('all')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
+            className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-medium border ${
               scope === 'all'
                 ? 'bg-[#0F294A] text-white border-[#0F294A]'
                 : 'border-slate-200 dark:border-slate-700 hover:border-teal-400'
@@ -923,7 +923,7 @@ export const PracticeCenterView: React.FC<PracticeCenterViewProps> = ({
           <button
             type="button"
             onClick={() => resetSession('vocab-drill')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 ${
+            className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 ${
               scope === 'vocab-drill'
                 ? 'bg-gradient-to-r from-[#0D9488] to-[#1D4ED8] text-white border-transparent'
                 : 'border-teal-300 dark:border-teal-800 text-[#0D9488] dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/30'
@@ -935,7 +935,7 @@ export const PracticeCenterView: React.FC<PracticeCenterViewProps> = ({
           <button
             type="button"
             onClick={() => resetSession('vocab-match')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 ${
+            className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 ${
               scope === 'vocab-match'
                 ? 'bg-indigo-600 text-white border-indigo-600'
                 : 'border-indigo-300 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/30'
@@ -947,7 +947,7 @@ export const PracticeCenterView: React.FC<PracticeCenterViewProps> = ({
           <button
             type="button"
             onClick={() => resetSession('placement')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
+            className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-medium border ${
               scope === 'placement'
                 ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
                 : 'border-slate-200 dark:border-slate-700 hover:border-blue-400'
@@ -960,7 +960,7 @@ export const PracticeCenterView: React.FC<PracticeCenterViewProps> = ({
               key={lvl}
               type="button"
               onClick={() => resetSession(lvl)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border ${
+              className={`min-h-[44px] md:min-h-[34px] px-3 py-1.5 rounded-lg text-xs font-medium border ${
                 scope === lvl
                   ? 'bg-[#0D9488] text-white border-[#0D9488]'
                   : 'border-slate-200 dark:border-slate-700 hover:border-teal-400'
