@@ -3,6 +3,26 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import { defineConfig } from 'vite';
 
+function getAllowedDevHosts(): string[] {
+  const hosts = new Set<string>(['localhost', '127.0.0.1']);
+  const candidates = [
+    process.env.APP_URL,
+    ...(process.env.ALLOWED_ORIGINS?.split(',') ?? []),
+    ...(process.env.VITE_ALLOWED_HOSTS?.split(',') ?? []),
+  ];
+  for (const raw of candidates) {
+    const val = raw?.trim();
+    if (!val || val === '*') continue;
+    try {
+      const hostname = val.includes('://') ? new URL(val).hostname : val.split(':')[0];
+      if (hostname) hosts.add(hostname.toLowerCase());
+    } catch {
+      // Ignore malformed host entries
+    }
+  }
+  return Array.from(hosts);
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
@@ -11,9 +31,9 @@ export default defineConfig({
     },
   },
   server: {
-    host: '0.0.0.0',
+    host: process.env.VITE_DEV_HOST?.trim() || '127.0.0.1',
     port: 3000,
-    allowedHosts: true,
+    allowedHosts: getAllowedDevHosts(),
     hmr: false,
   },
   build: {

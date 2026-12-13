@@ -75,7 +75,7 @@ Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`:
 
 1. **Tier 1 — Human Dictionary Audio**: Plays verified `https:` Wiktionary / Free Dictionary recordings (`audioUrl`) first when available (with unsafe URI schemes blocked).
 2. **Tier 2 — Filtered Neural System Voices**: Selects high-quality neural/vendor `speechSynthesis` voices while filtering out generic/robotic synthesizers (`eSpeak`, `festival`, `mbrola`, `pico`, `flite`).
-3. **Tier 3 — Keyless Cloud Web TTS Stream (`/api/tts`)**: Streams MP3 pronunciation audio through Express when no high-quality Arabic neural voice is present locally, backed by an in-memory bounded cache (`300` entries, 1-hour TTL) and clean offline fallback.
+3. **Tier 3 — Keyless Cloud Web TTS Stream (`POST /api/tts`)**: Submits normalized pronunciation requests via `POST /api/tts` (`Cache-Control: private, no-store`, forwarding text transiently to Google Translate TTS with an explicit in-app disclosure) when no high-quality local voice is installed, backed by an in-memory cache and offline local speech fallback.
 4. **Arabic Phonetic & Harakat Normalization (`normalizeArabicTtsText`)**: Maps isolated Arabic letters and traditional hamza-ending names (`ب` / `بَاء` -> `بَا`, `ت` / `تَاء` -> `تَا`, `ث` / `ثَاء` -> `ثَا`, `ح` / `حَاء` -> `حَا`) and strips unintended trailing tanween (`ً ٌ ٍ`) on standalone cards while preserving explicit tanween grammar drills.
 
 ### Vocabulary Library, SM-2 Revision & Keyless Online Lookup
@@ -94,7 +94,7 @@ Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`:
 
 - Upload `.pdf`, `.docx`, `.xlsx`, or `.pptx` files up to **15 MB**.
 - **Off-Thread Extraction**: Runs primary parsing in an in-browser Web Worker (`src/workers/documentParser.worker.ts`) with progress stages and cancellation (`AbortController`), plus optional Express `node:worker_threads` analysis (`server/documents/extractor.ts`) with timeout/abort hard termination and concurrency limits.
-- **Multi-Format Parser Stack**: Uses `pdfjs-dist` (`isEvalSupported: false`), `exceljs` for spreadsheets, and `jszip` + XML extraction for `.docx` / `.pptx` (with OOXML macro/executable blocking, XXE `<!DOCTYPE`/`<!ENTITY` rejection, Zip-Slip checks, expansion ratio limits, and page/sheet/slide caps).
+- **Multi-Format Parser Stack**: Uses `pdfjs-dist` (`isEvalSupported: false` on both browser worker and server parser), `exceljs` for spreadsheets, and `jszip` + XML extraction for `.docx` / `.pptx` (with OOXML macro/executable blocking, XXE `<!DOCTYPE`/`<!ENTITY` rejection, Zip-Slip checks, expansion ratio limits, and page/sheet/slide caps).
 - **Grounded Study Outputs**: Generates extractive summaries, keyword frequencies, bilingual flashcard suggestions (1-click add to SM-2), cloze exercises, and cited Q&A locally via deterministic Rule-Based NLP (`RuleBasedProvider`), with optional local open-source (`LOCAL_AI_URL`) or confirmed external (`PUBLIC_AI_URL`) model endpoints.
 
 ### Offline-First Storage, PWA & Android Install
@@ -105,9 +105,9 @@ Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`:
 
 ### Security Architecture & Hardening
 
-- **Signed Session & CSRF Protection (`server/security/sessionAuth.ts`, `server.ts`)**: Issues HMAC-SHA256 `HttpOnly` `lm_sid` and `lm_csrf` cookies with `POST /api/session` rotation, CSRF-protected `POST /api/session/revoke` blocklisting, constant-time token comparison, and per-document session ownership checks.
-- **HTTP & Input Hardening (`server.ts`, `server/security/sanitizer.ts`)**: Configures Helmet CSP (`script-src 'self'` in production, explicit `ALLOWED_FRAME_ANCESTORS` without wildcards), tightened `Permissions-Policy`, `Cache-Control: no-store, private` on session/document responses, trusted-origin CORS & `Referer` checks, strict `Content-Type` validation, and JSON prototype-pollution scrubbing (`__proto__`, `constructor`, `prototype`, max depth 20).
-- **SSRF & Environment Protection (`server/security/ssrfGuard.ts`, `server/security/envCheck.ts`)**: Pins outbound DNS resolution on single lookup, blocks loopback/RFC1918/CGNAT/metadata/`192.0.0.0/24`/`192.0.2.0/24`/`198.18.0.0/15`/`198.51.100.0/24`/`203.0.113.0/24`/IPv4-mapped hex IPv6 ranges, rejects redirects by default, enforces stream size caps, and provides `validateStrictSecurityConfig` for production secret/origin enforcement.
+- **Signed Session & Distinct CSRF Protection (`server/security/sessionAuth.ts`, `server.ts`)**: Issues HMAC-SHA256 `HttpOnly` `lm_sid` and `lm_csrf` cookies with `CSRF_SECRET` key separation (or domain-separated subkey), `POST /api/session` rotation, CSRF-protected `POST /api/session/revoke` blocklisting, constant-time token comparison, and per-document session ownership checks.
+- **HTTP, CORS & Input Hardening (`server.ts`, `server/security/sanitizer.ts`)**: Configures Helmet CSP (`script-src 'self'` in production, explicit `ALLOWED_FRAME_ANCESTORS` without wildcards), tightened `Permissions-Policy`, `Cache-Control: no-store, private` on session/document/TTS responses, exact scheme/host/port CORS & `Referer` checks (rejecting `http://` in production), strict `Content-Type` validation, and JSON prototype-pollution scrubbing (`__proto__`, `constructor`, `prototype`, max depth 20).
+- **Outbound Guard & Startup Validation (`server/security/ssrfGuard.ts`, `server/security/envCheck.ts`)**: Pins outbound DNS resolution on single lookup, keeps timeout enforcement active through response body consumption to tear down stalled streams, blocks private/loopback/CGNAT/metadata/reserved IPv4 & IPv6 ranges, rejects redirects by default, enforces byte limits, and activates `validateStartupEnvironment` strict production validation at startup.
 - **Layered Rate Limiting & Redacted Audit Logs (`server/security/rateLimiter.ts`, `server/security/logger.ts`)**: Stacks independent IP, session, and global-expensive rate-limit buckets, ignores spoofed `X-Forwarded-For` unless `TRUSTED_PROXIES` is configured, and emits correlation-tagged `SECURITY_AUDIT` logs that redact Bearer tokens, JWTs, cookies, CSRF tokens, and extracted document text.
 
 ---
@@ -155,7 +155,7 @@ Implemented across `src/utils/speechEngine.ts` and `server/tts/ttsService.ts`:
 │   ├── utils/                    # Speech/TTS engine, SM-2 scheduler, IndexedDB v3 store, virtual list, PWA helpers
 │   ├── workers/                  # In-browser Document Lab Web Worker
 │   └── App.tsx                   # Root layout, lazy routes, navigation & hydration
-├── tests/                        # Vitest unit, UI, curriculum, backend, PWA, and security V7/V8 suites
+├── tests/                        # Vitest unit, UI, curriculum, backend, PWA, and security V7/V8/V9 suites
 ├── server.ts                     # Express API, compression, security middleware & Vite middleware
 ├── vite.config.ts
 ├── package.json

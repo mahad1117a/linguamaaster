@@ -362,7 +362,13 @@ async function executePinnedRequest(
   }
 
   return new Promise<Response>((resolve, reject) => {
-    let settled = false;
+    let headersSettled = false;
+    let streamClosed = false;
+    let activeIncoming: http.IncomingMessage | null = null;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let activeStreamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let streamAbortError: Error | null = null;
+
     const overallTimer = setTimeout(() => {
       controller.abort(new Error(`Outbound request timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
@@ -378,11 +384,28 @@ async function executePinnedRequest(
     };
 
     const fail = (err: unknown) => {
-      if (settled) return;
-      settled = true;
+      const error = err instanceof Error ? err : new Error(String(err));
       cleanupTimers();
-      req.destroy();
-      reject(err instanceof Error ? err : new Error(String(err)));
+
+      if (!headersSettled) {
+        headersSettled = true;
+        req.destroy(error);
+        reject(error);
+        return;
+      }
+
+      if (!streamClosed) {
+        streamClosed = true;
+        streamAbortError = error;
+        try {
+          activeStreamController?.error(error);
+        } catch {
+          // Stream controller already closed or errored
+        }
+        activeIncoming?.destroy(error);
+        req.destroy(error);
+        void activeReader?.cancel(error).catch(() => {});
+      }
     };
 
     const useEnvProxyForRemote =
@@ -424,6 +447,14 @@ async function executePinnedRequest(
     };
 
     const req = transport.request(reqOptions, (incoming) => {
+      activeIncoming = incoming;
+      incoming.on('error', (err) => {
+        fail(err);
+      });
+      incoming.setTimeout(timeoutMs, () => {
+        fail(new Error(`Outbound response body timed out after ${timeoutMs}ms from ${rawHostname}.`));
+      });
+
       const status = incoming.statusCode ?? 500;
       const contentLen = incoming.headers['content-length'];
       if (contentLen) {
@@ -446,9 +477,10 @@ async function executePinnedRequest(
 
       // Redirect statuses: resolve cleanly so caller loop handles redirect policy before buffering body
       if (status >= 300 && status < 400) {
+        streamClosed = true;
         incoming.resume();
-        if (!settled) {
-          settled = true;
+        if (!headersSettled) {
+          headersSettled = true;
           cleanupTimers();
           resolve(new Response(null, { status, headers: respHeaders }));
         }
@@ -458,23 +490,42 @@ async function executePinnedRequest(
       let receivedBytes = 0;
       const webStream = Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
       const reader = webStream.getReader();
+      activeReader = reader;
 
       const guardedStream = new ReadableStream<Uint8Array>({
+        start(streamController) {
+          activeStreamController = streamController;
+          if (streamAbortError) {
+            streamController.error(streamAbortError);
+          }
+        },
         async pull(streamController) {
+          if (streamAbortError) {
+            streamController.error(streamAbortError);
+            return;
+          }
           try {
             const { done, value } = await reader.read();
+            if (streamAbortError) {
+              streamController.error(streamAbortError);
+              return;
+            }
             if (done) {
-              cleanupTimers();
-              streamController.close();
+              if (!streamClosed) {
+                streamClosed = true;
+                cleanupTimers();
+                streamController.close();
+              }
               return;
             }
             if (value) {
               receivedBytes += value.byteLength;
               if (receivedBytes > maxBytes) {
+                streamClosed = true;
+                cleanupTimers();
                 await reader.cancel().catch(() => {});
                 incoming.destroy();
                 req.destroy();
-                cleanupTimers();
                 streamController.error(
                   new Error(`Upstream response exceeded safe ${maxBytes}-byte limit.`)
                 );
@@ -483,11 +534,15 @@ async function executePinnedRequest(
               streamController.enqueue(value);
             }
           } catch (err) {
-            cleanupTimers();
-            streamController.error(err);
+            if (!streamClosed) {
+              streamClosed = true;
+              cleanupTimers();
+              streamController.error(streamAbortError ?? err);
+            }
           }
         },
         async cancel() {
+          streamClosed = true;
           cleanupTimers();
           await reader.cancel().catch(() => {});
           incoming.destroy();
@@ -495,11 +550,12 @@ async function executePinnedRequest(
         },
       });
 
-      if (!settled) {
-        settled = true;
+      if (!headersSettled) {
+        headersSettled = true;
         // For null-body statuses (204, 304) Web Response disallows body
         const isNullBody = status === 204 || status === 205 || status === 304;
         if (isNullBody) {
+          streamClosed = true;
           cleanupTimers();
           incoming.resume();
           resolve(new Response(null, { status, headers: respHeaders }));
@@ -522,7 +578,7 @@ async function executePinnedRequest(
     controller.signal.addEventListener(
       'abort',
       () => {
-        fail(controller.signal.reason || new Error('Outbound request timed out.'));
+        fail(controller.signal.reason || new Error(`Outbound request timed out after ${timeoutMs}ms.`));
       },
       { once: true }
     );

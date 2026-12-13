@@ -14,6 +14,7 @@ import { VocabularyAndRevisionView } from '../src/components/VocabularyAndRevisi
 import { getLocalDateKey } from '../src/utils/dateUtils';
 import { createDefaultState } from '../src/utils/indexedDbStore';
 import {
+  inspectTTSCapability,
   normalizeArabicTtsText,
   selectBestVoice,
   speakText,
@@ -637,7 +638,7 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
     expect(mailLink).toHaveAttribute('href', 'mailto:mahad59632@gmail.com');
   });
 
-  it('normalizes isolated Arabic letters, strips trailing tanween, filters generic voices, and uses 3-tier Audio TTS fallback', () => {
+  it('normalizes isolated Arabic letters, strips trailing tanween, filters generic voices, and uses 3-tier Audio TTS fallback', async () => {
     expect(normalizeArabicTtsText('ب')).toBe('بَا');
     expect(normalizeArabicTtsText('ت')).toBe('تَا');
     expect(normalizeArabicTtsText('بَاء')).toBe('بَا');
@@ -666,10 +667,28 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
     );
     expect(hqRes.isHighQuality).toBe(true);
 
-    // 3-tier priority: human audioUrl -> neural speechSynthesis -> /api/tts Audio stream
+    // Privacy disclosure explains Google Translate TTS fallback when no local high-quality Arabic voice is installed
+    const report = inspectTTSCapability('ar-SA');
+    expect(report.statusMessage).toMatch(/Google Translate TTS/i);
+
+    // 3-tier priority: human audioUrl -> neural speechSynthesis -> private POST /api/tts Audio stream
     const createdUrls: string[] = [];
     const origAudio = globalThis.Audio;
+    const origFetch = globalThis.fetch;
+    const origCreateObjectUrl = URL.createObjectURL;
+    const origRevokeObjectUrl = URL.revokeObjectURL;
     const origSynth = window.speechSynthesis;
+
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(new Uint8Array(256).fill(1), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      })
+    );
+    globalThis.fetch = mockFetch as unknown as typeof fetch;
+    URL.createObjectURL = vi.fn(() => 'blob:mock-tts-audio-1');
+    URL.revokeObjectURL = vi.fn();
+
     globalThis.Audio = class {
       src: string;
       playbackRate = 1;
@@ -703,13 +722,23 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
       });
       expect(createdUrls[0]).toBe('https://upload.wikimedia.org/example.ogg');
 
-      // Tier 3: With no high-quality Arabic voice, streams /api/tts with normalized phonetic text
+      // Tier 3: With no high-quality Arabic voice, posts normalized phonetic text to POST /api/tts
       speakText('ب', 'ar-SA');
-      expect(createdUrls[1]).toContain('/api/tts?');
-      expect(createdUrls[1]).toContain(encodeURIComponent('بَا'));
-      expect(createdUrls[1]).toContain('lang=ar');
+      await new Promise((r) => setTimeout(r, 20));
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/tts',
+        expect.objectContaining({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'بَا', lang: 'ar', rate: 0.95 }),
+        })
+      );
+      expect(createdUrls[1]).toBe('blob:mock-tts-audio-1');
     } finally {
       globalThis.Audio = origAudio;
+      globalThis.fetch = origFetch;
+      URL.createObjectURL = origCreateObjectUrl;
+      URL.revokeObjectURL = origRevokeObjectUrl;
       Object.defineProperty(window, 'speechSynthesis', {
         configurable: true,
         value: origSynth,

@@ -116,8 +116,29 @@ const HIGH_QUALITY_ARABIC_VOICE_RE =
   /google|microsoft|natural|neural|online|apple|siri|tarik|maged|laila|salma|shakir|hamed|zariyah|naayf|mariam|arabic test/i;
 
 let activeTtsAudio: HTMLAudioElement | null = null;
+let activeTtsAbortController: AbortController | null = null;
+let activeTtsBlobUrl: string | null = null;
+
+function revokeActiveBlobUrl(): void {
+  if (activeTtsBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(activeTtsBlobUrl);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  activeTtsBlobUrl = null;
+}
 
 function stopActiveAudioElement(): void {
+  if (activeTtsAbortController) {
+    try {
+      activeTtsAbortController.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    activeTtsAbortController = null;
+  }
   if (activeTtsAudio) {
     try {
       activeTtsAudio.onended = null;
@@ -129,6 +150,7 @@ function stopActiveAudioElement(): void {
     }
     activeTtsAudio = null;
   }
+  revokeActiveBlobUrl();
 }
 
 function normalizeLangTag(tag: string): string {
@@ -226,7 +248,7 @@ export function inspectTTSCapability(locale: string): VoiceCapabilityReport {
       offlineVoiceDetected: false,
       activeVoiceName: null,
       statusMessage: hasAudioApi
-        ? 'Keyless Cloud Neural TTS Audio active (no OS speech engine required).'
+        ? 'Cloud Web TTS active (text may be sent to Google Translate TTS without storage; no OS voice required).'
         : 'Audio playback is not supported in this browser.',
     };
   }
@@ -255,7 +277,7 @@ export function inspectTTSCapability(locale: string): VoiceCapabilityReport {
       offlineVoiceDetected: false,
       activeVoiceName: null,
       statusMessage:
-        'Keyless Cloud Arabic Neural TTS active (guarantees accurate pronunciation on mobile & desktop).',
+        'Cloud Arabic TTS fallback active (text may be sent to Google Translate TTS, non-stored; local speech fallback offline).',
     };
   }
 
@@ -266,7 +288,7 @@ export function inspectTTSCapability(locale: string): VoiceCapabilityReport {
       offlineVoiceDetected: false,
       activeVoiceName: null,
       statusMessage: hasAudioApi
-        ? `Keyless Web Neural TTS active for ${locale} (no OS voice pack needed).`
+        ? `Cloud Web TTS fallback active for ${locale} (text may be sent to Google Translate TTS, non-stored).`
         : `No dedicated ${locale} TTS voice detected on this device.`,
     };
   }
@@ -278,8 +300,8 @@ export function inspectTTSCapability(locale: string): VoiceCapabilityReport {
     offlineVoiceDetected: isLocal,
     activeVoiceName: chosen?.name ?? null,
     statusMessage: isLocal
-      ? `Offline-capable local voice detected (${chosen?.name}).`
-      : `Neural voice detected (${chosen?.name}); Cloud Web TTS backup ready.`,
+      ? `Offline-capable local voice detected (${chosen?.name}); audio stays on device.`
+      : `Neural voice detected (${chosen?.name}); Cloud Google Translate TTS backup available if needed (non-stored).`,
   };
 }
 
@@ -345,14 +367,19 @@ function playAudioStream(
   url: string,
   rate: number,
   onSuccessEnd: (() => void) | undefined,
-  onFallback: () => void
+  onFallback: () => void,
+  options: { isManagedBlobUrl?: boolean } = {}
 ): boolean {
-  if (typeof Audio === 'undefined' || !isSafeAudioUrl(url)) {
+  const allowedUrl = options.isManagedBlobUrl ? url.startsWith('blob:') : isSafeAudioUrl(url);
+  if (typeof Audio === 'undefined' || !allowedUrl) {
     onFallback();
     return false;
   }
   try {
     stopActiveAudioElement();
+    if (options.isManagedBlobUrl) {
+      activeTtsBlobUrl = url;
+    }
     const audio = new Audio(url);
     audio.playbackRate = Math.min(1.5, Math.max(0.5, rate));
     activeTtsAudio = audio;
@@ -362,11 +389,13 @@ function playAudioStream(
       if (fellBack) return;
       fellBack = true;
       if (activeTtsAudio === audio) activeTtsAudio = null;
+      if (options.isManagedBlobUrl) revokeActiveBlobUrl();
       onFallback();
     };
 
     audio.onended = () => {
       if (activeTtsAudio === audio) activeTtsAudio = null;
+      if (options.isManagedBlobUrl) revokeActiveBlobUrl();
       onSuccessEnd?.();
     };
     audio.onerror = triggerFallback;
@@ -377,16 +406,70 @@ function playAudioStream(
     }
     return true;
   } catch {
+    if (options.isManagedBlobUrl) revokeActiveBlobUrl();
     onFallback();
     return false;
   }
 }
 
+function playPostTtsAudio(
+  spokenText: string,
+  lang: string,
+  rate: number,
+  onSuccessEnd: (() => void) | undefined,
+  onFallback: () => void
+): boolean {
+  if (
+    typeof fetch !== 'function' ||
+    typeof Audio === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return false;
+  }
+
+  stopActiveAudioElement();
+  const controller = new AbortController();
+  activeTtsAbortController = controller;
+
+  void fetch('/api/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: spokenText, lang, rate }),
+    signal: controller.signal,
+  })
+    .then(async (resp) => {
+      if (controller.signal.aborted || activeTtsAbortController !== controller) return;
+      if (!resp.ok) {
+        activeTtsAbortController = null;
+        onFallback();
+        return;
+      }
+      const blob = await resp.blob();
+      if (controller.signal.aborted || activeTtsAbortController !== controller) return;
+      if (!blob || blob.size < 100) {
+        activeTtsAbortController = null;
+        onFallback();
+        return;
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      activeTtsAbortController = null;
+      playAudioStream(blobUrl, rate, onSuccessEnd, onFallback, { isManagedBlobUrl: true });
+    })
+    .catch(() => {
+      if (controller.signal.aborted || activeTtsAbortController !== controller) return;
+      activeTtsAbortController = null;
+      onFallback();
+    });
+
+  return true;
+}
+
 /**
  * Smart 3-tier TTS playback priority:
  * 1. Human audio URL (Wiktionary / Free Dictionary) when provided
- * 2. High-quality native neural voice via window.speechSynthesis (excluding generic fallbacks)
- * 3. Keyless Web TTS Audio stream (/api/tts) with offline fallback to local speechSynthesis
+ * 2. High-quality native neural voice via window.speechSynthesis (stays strictly on-device)
+ * 3. Keyless Cloud Web TTS via private POST /api/tts (never cached/stored; falls back cleanly to local speechSynthesis offline)
  */
 export function speakText(
   text: string,
@@ -425,25 +508,30 @@ export function speakText(
     const { voice, isHighQuality } = selectBestVoice(voices, locale, options.voiceName);
     const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
-    // Tier 2: High-quality native neural voice
+    // Tier 2: High-quality native neural voice (strictly on-device)
     if (isHighQuality && voice) {
       return speakWithBrowserSynthesis(spokenText, locale, options, voice);
     }
 
-    // Tier 3: Keyless Web TTS Audio stream (/api/tts) when online
+    // Tier 3: Private POST /api/tts audio stream when online (with local speechSynthesis fallback)
     if (!isOffline && typeof Audio !== 'undefined') {
-      const ttsUrl = `/api/tts?text=${encodeURIComponent(spokenText)}&lang=${encodeURIComponent(
-        baseLang === 'zh' ? 'zh-CN' : baseLang
-      )}&rate=${encodeURIComponent(String(rate))}`;
-
-      return playAudioStream(ttsUrl, rate, options.onEnd, () => {
-        // Offline / stream failure fallback to whatever local voice is available
+      const targetLang = baseLang === 'zh' ? 'zh-CN' : baseLang;
+      const fallbackToLocalSynth = () => {
         if (voice || (typeof window !== 'undefined' && 'speechSynthesis' in window)) {
           speakWithBrowserSynthesis(spokenText, locale, options, voice);
         } else {
           options.onEnd?.();
         }
-      });
+      };
+
+      if (playPostTtsAudio(spokenText, targetLang, rate, options.onEnd, fallbackToLocalSynth)) {
+        return true;
+      }
+
+      const ttsUrl = `/api/tts?text=${encodeURIComponent(spokenText)}&lang=${encodeURIComponent(
+        targetLang
+      )}&rate=${encodeURIComponent(String(rate))}`;
+      return playAudioStream(ttsUrl, rate, options.onEnd, fallbackToLocalSynth);
     }
 
     // Offline fallback to local speechSynthesis

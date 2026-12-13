@@ -13,6 +13,7 @@ export interface SessionContext {
 
 export interface SessionManagerOptions {
   secret?: string;
+  csrfSecret?: string;
   ttlMs?: number;
 }
 
@@ -56,18 +57,30 @@ function isHttpsRequest(req: Request): boolean {
 
 export class SessionManager {
   private readonly secretKey: Buffer;
+  private readonly csrfKey: Buffer;
   private readonly ttlMs: number;
   private readonly revokedSessionIds = new Map<string, number>();
   private static readonly MAX_REVOKED_ENTRIES = 10_000;
 
   constructor(options: SessionManagerOptions = {}) {
-    const envSecret = options.secret ?? process.env.SESSION_SECRET?.trim();
+    const envSecret = options.secret?.trim() ?? process.env.SESSION_SECRET?.trim();
     if (envSecret && envSecret.length >= 16) {
       this.secretKey = crypto.createHash('sha256').update(envSecret, 'utf8').digest();
     } else {
       // Ephemeral per-process CSPRNG secret when SESSION_SECRET is unset
       this.secretKey = crypto.randomBytes(32);
     }
+
+    const envCsrfSecret = options.csrfSecret?.trim() ?? process.env.CSRF_SECRET?.trim();
+    if (envCsrfSecret && envCsrfSecret.length >= 16 && envCsrfSecret !== envSecret) {
+      this.csrfKey = crypto.createHash('sha256').update(envCsrfSecret, 'utf8').digest();
+    } else {
+      this.csrfKey = crypto
+        .createHmac('sha256', this.secretKey)
+        .update('linguamaster:csrf-subkey:v1', 'utf8')
+        .digest();
+    }
+
     this.ttlMs = options.ttlMs ?? DEFAULT_SESSION_TTL_MS;
   }
 
@@ -111,7 +124,7 @@ export class SessionManager {
 
   deriveCsrfToken(sessionId: string): string {
     return crypto
-      .createHmac('sha256', this.secretKey)
+      .createHmac('sha256', this.csrfKey)
       .update(`csrf:${sessionId}`, 'utf8')
       .digest('base64url');
   }

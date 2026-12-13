@@ -85,17 +85,19 @@ export function validateStrictSecurityConfig(
   };
 }
 
-export function validateServerEnvironment(): StartupEnvReport {
+export function validateServerEnvironment(
+  envSource: Record<string, string | undefined> = process.env
+): StartupEnvReport {
   const warnings: string[] = [];
-  const nodeEnv = process.env.NODE_ENV || 'development';
-  const rawPort = process.env.PORT;
+  const nodeEnv = envSource.NODE_ENV || 'development';
+  const rawPort = envSource.PORT;
   const port = rawPort ? Number(rawPort) : 3000;
 
   if (rawPort && (!Number.isInteger(port) || port < 1 || port > 65535)) {
     warnings.push('PORT is invalid; falling back to 3000.');
   }
 
-  const sessionSecret = process.env.SESSION_SECRET?.trim() ?? '';
+  const sessionSecret = envSource.SESSION_SECRET?.trim() ?? '';
   if (nodeEnv === 'production' && !sessionSecret) {
     warnings.push(
       'SESSION_SECRET is not set; using an ephemeral per-process CSPRNG secret (sessions reset on restart).'
@@ -110,7 +112,7 @@ export function validateServerEnvironment(): StartupEnvReport {
     warnings.push('SESSION_SECRET contains a predictable word in production; rotate immediately.');
   }
 
-  const allowedOriginsRaw = process.env.ALLOWED_ORIGINS?.trim();
+  const allowedOriginsRaw = envSource.ALLOWED_ORIGINS?.trim();
   if (allowedOriginsRaw) {
     const origins = allowedOriginsRaw.split(',').map((o) => o.trim()).filter(Boolean);
     if (origins.some((o) => o === '*')) {
@@ -121,9 +123,9 @@ export function validateServerEnvironment(): StartupEnvReport {
     }
   }
 
-  if (process.env.APP_URL) {
+  if (envSource.APP_URL) {
     try {
-      const u = new URL(process.env.APP_URL);
+      const u = new URL(envSource.APP_URL);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') {
         warnings.push('APP_URL must use http: or https: scheme.');
       }
@@ -132,9 +134,9 @@ export function validateServerEnvironment(): StartupEnvReport {
     }
   }
 
-  if (process.env.LOCAL_AI_URL) {
+  if (envSource.LOCAL_AI_URL) {
     try {
-      const u = new URL(process.env.LOCAL_AI_URL);
+      const u = new URL(envSource.LOCAL_AI_URL);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') {
         warnings.push('LOCAL_AI_URL must use http: or https: scheme.');
       }
@@ -143,9 +145,9 @@ export function validateServerEnvironment(): StartupEnvReport {
     }
   }
 
-  if (process.env.PUBLIC_AI_URL) {
+  if (envSource.PUBLIC_AI_URL) {
     try {
-      const u = new URL(process.env.PUBLIC_AI_URL);
+      const u = new URL(envSource.PUBLIC_AI_URL);
       if (u.protocol !== 'https:') {
         warnings.push('PUBLIC_AI_URL must use https: scheme.');
       }
@@ -160,4 +162,20 @@ export function validateServerEnvironment(): StartupEnvReport {
     nodeEnv,
     port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 3000,
   };
+}
+
+/**
+ * Enforces strict production security validation (throwing [SECURITY_STARTUP_FATAL] on
+ * missing/weak secrets or insecure production origins) while preserving zero-config
+ * local development & preview startup when NODE_ENV !== 'production'.
+ */
+export function validateStartupEnvironment(
+  envSource: Record<string, string | undefined> = process.env
+): {
+  report: StartupEnvReport;
+  securityConfig: ReturnType<typeof validateStrictSecurityConfig>;
+} {
+  const report = validateServerEnvironment(envSource);
+  const securityConfig = validateStrictSecurityConfig(envSource);
+  return { report, securityConfig };
 }

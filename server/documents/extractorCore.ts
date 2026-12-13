@@ -257,6 +257,7 @@ async function extractPdfUnits(
     data: uint8,
     useSystemFonts: true,
     disableFontFace: true,
+    isEvalSupported: false,
     verbosity: 0,
   });
 

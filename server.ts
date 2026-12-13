@@ -9,7 +9,7 @@ import zlib from 'node:zlib';
 import { AIService } from './server/ai/AIService.ts';
 import type { ExtractedDocument, ProviderKind } from './server/ai/AIProvider.ts';
 import { extractDocumentFromBuffer, sanitizeFileName } from './server/documents/extractor.ts';
-import { validateServerEnvironment } from './server/security/envCheck.ts';
+import { validateStartupEnvironment } from './server/security/envCheck.ts';
 import { parseValidatedFallbackDocument } from './server/security/fallbackSchema.ts';
 import { generateCorrelationId, logSecurityEvent, redactSensitiveData } from './server/security/logger.ts';
 import {
@@ -80,28 +80,81 @@ function hasValidMagicSignature(
   return isZip || isEncryptedCFB;
 }
 
-function getAllowedOrigins(reqHost: string | undefined): Set<string> {
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string') {
+    return proto.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return false;
+}
+
+function getAllowedOrigins(
+  req: Request,
+  isProd: boolean,
+  extraAllowedOrigins?: string[]
+): Set<string> {
   const allowed = new Set<string>();
-  if (reqHost) allowed.add(reqHost.toLowerCase());
-  if (process.env.APP_URL) {
+  const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (reqHost && !/[\s/@\\]/.test(reqHost)) {
     try {
-      allowed.add(new URL(process.env.APP_URL).host.toLowerCase());
+      const protocol = isProd || isHttpsRequest(req) ? 'https:' : 'http:';
+      const selfOrigin = new URL(`${protocol}//${reqHost}`).origin.toLowerCase();
+      if (!isProd || selfOrigin.startsWith('https://')) {
+        allowed.add(selfOrigin);
+      }
     } catch {
-      // ignore malformed APP_URL
+      // Ignore malformed Host header
     }
   }
-  if (process.env.ALLOWED_ORIGINS) {
-    for (const raw of process.env.ALLOWED_ORIGINS.split(',')) {
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
-      try {
-        allowed.add(new URL(trimmed).host.toLowerCase());
-      } catch {
-        allowed.add(trimmed.toLowerCase());
+
+  const configured = [
+    ...(process.env.APP_URL ? [process.env.APP_URL] : []),
+    ...(process.env.ALLOWED_ORIGINS?.split(',') ?? []),
+    ...(extraAllowedOrigins ?? []),
+  ];
+
+  for (const raw of configured) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '*') continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) continue;
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+      if (isProd && parsed.protocol !== 'https:') continue;
+      if (parsed.origin && parsed.origin !== 'null') {
+        allowed.add(parsed.origin.toLowerCase());
       }
+    } catch {
+      // Ignore malformed origin strings
     }
   }
   return allowed;
+}
+
+function isTrustedOriginUrl(
+  candidateUrl: URL,
+  allowedOrigins: Set<string>,
+  isProd: boolean
+): boolean {
+  if (candidateUrl.protocol !== 'https:' && candidateUrl.protocol !== 'http:') {
+    return false;
+  }
+  if (isProd && candidateUrl.protocol !== 'https:') {
+    return false;
+  }
+  if (!candidateUrl.origin || candidateUrl.origin === 'null') {
+    return false;
+  }
+  const normalizedOrigin = candidateUrl.origin.toLowerCase();
+  if (allowedOrigins.has(normalizedOrigin)) {
+    return true;
+  }
+  // Allow loopback dev frontends (e.g. Vite 3000/5173) strictly in non-production environments
+  if (!isProd && (candidateUrl.hostname === 'localhost' || candidateUrl.hostname === '127.0.0.1')) {
+    return true;
+  }
+  return false;
 }
 
 function parseAllowedFrameAncestors(extra?: string[]): string[] {
@@ -144,11 +197,13 @@ export interface CreateAppOptions {
   sessionCreateLimitMax?: number;
   globalExpensiveLimitMax?: number;
   sessionSecret?: string;
+  csrfSecret?: string;
   sessionTtlMs?: number;
   documentTtlMs?: number;
   maxConcurrentExtractions?: number;
   trustProxy?: boolean | number | string | string[];
   allowedFrameAncestors?: string[];
+  allowedOrigins?: string[];
   nodeEnv?: string;
   extractionTimeoutMs?: number;
 }
@@ -169,6 +224,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const onlineVocabService = new OnlineVocabService();
   const sessionManager = new SessionManager({
     secret: options.sessionSecret,
+    csrfSecret: options.csrfSecret,
     ttlMs: options.sessionTtlMs,
   });
   const docTtlMs = options.documentTtlMs ?? DOCUMENT_TTL_MS;
@@ -263,17 +319,14 @@ export function createApp(options: CreateAppOptions = {}) {
     next();
   });
 
-  // Strict trusted-origin CORS & Referer validation for /api routes (no wildcard CORS, supports credentials)
+  // Strict exact-origin CORS & Referer validation for /api routes (no wildcard CORS, supports credentials)
   app.use('/api', (req: RequestWithId, res, next) => {
     const origin = req.headers.origin;
-    const allowedHosts = getAllowedOrigins(req.headers.host);
+    const allowedOrigins = getAllowedOrigins(req, isProd, options.allowedOrigins);
     if (origin) {
       try {
         const parsed = new URL(origin);
-        const originHost = parsed.host.toLowerCase();
-        const isLocalhost =
-          parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-        if (!allowedHosts.has(originHost) && !isLocalhost) {
+        if (!isTrustedOriginUrl(parsed, allowedOrigins, isProd)) {
           logSecurityEvent('warn', 'CSRF_VIOLATION', req.requestId ?? 'unknown', {
             reason: 'UNTRUSTED_ORIGIN',
             origin,
@@ -282,7 +335,7 @@ export function createApp(options: CreateAppOptions = {}) {
           res.status(403).json({ error: 'Cross-origin request blocked by server policy.' });
           return;
         }
-        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Origin', parsed.origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
@@ -310,10 +363,7 @@ export function createApp(options: CreateAppOptions = {}) {
       // Fallback Referer check on mutating requests when Origin is omitted
       try {
         const refUrl = new URL(req.headers.referer);
-        const refHost = refUrl.host.toLowerCase();
-        const isLocalhost =
-          refUrl.hostname === 'localhost' || refUrl.hostname === '127.0.0.1';
-        if (!allowedHosts.has(refHost) && !isLocalhost) {
+        if (!isTrustedOriginUrl(refUrl, allowedOrigins, isProd)) {
           logSecurityEvent('warn', 'CSRF_VIOLATION', req.requestId ?? 'unknown', {
             reason: 'UNTRUSTED_REFERER',
             path: req.path,
@@ -728,7 +778,11 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.get('/api/tts', async (req, res) => {
+  async function handleTtsSynthesis(
+    req: Request,
+    res: Response,
+    params: { rawText: unknown; rawLang: unknown; rawRate: unknown }
+  ) {
     try {
       if (
         !enforceLayeredRouteRateLimit(
@@ -742,10 +796,18 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
 
-      const text = typeof req.query.text === 'string' ? req.query.text.trim() : '';
-      const lang = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'ar';
-      const rateRaw = typeof req.query.rate === 'string' ? Number(req.query.rate) : 1;
-      const rate = Number.isFinite(rateRaw) ? Math.min(1.5, Math.max(0.5, rateRaw)) : 1;
+      const text = typeof params.rawText === 'string' ? params.rawText.trim() : '';
+      const lang =
+        typeof params.rawLang === 'string' && params.rawLang.trim()
+          ? params.rawLang.trim()
+          : 'ar';
+      const parsedRate =
+        typeof params.rawRate === 'number'
+          ? params.rawRate
+          : typeof params.rawRate === 'string'
+          ? Number(params.rawRate)
+          : 1;
+      const rate = Number.isFinite(parsedRate) ? Math.min(1.5, Math.max(0.5, parsedRate)) : 1;
 
       if (!text || text.length > 300) {
         res.status(400).json({ error: 'Please provide TTS text (1–300 characters).' });
@@ -763,11 +825,30 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       res.setHeader('Content-Type', audio.contentType);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Pragma', 'no-cache');
       res.send(audio.buffer);
     } catch {
       res.status(500).json({ error: 'TTS audio generation failed cleanly.' });
     }
+  }
+
+  // Preferred POST endpoint for personalized speech (keeps spoken text out of URLs/logs/shared caches)
+  app.post('/api/tts', async (req, res) => {
+    const body = (req.body ?? {}) as { text?: unknown; lang?: unknown; rate?: unknown };
+    await handleTtsSynthesis(req, res, {
+      rawText: body.text,
+      rawLang: body.lang,
+      rawRate: body.rate,
+    });
+  });
+
+  app.get('/api/tts', async (req, res) => {
+    await handleTtsSynthesis(req, res, {
+      rawText: req.query.text,
+      rawLang: req.query.lang,
+      rawRate: req.query.rate,
+    });
   });
 
   app.get('/api/vocab/countries', async (req, res) => {
@@ -1241,10 +1322,9 @@ export function createApp(options: CreateAppOptions = {}) {
   return app;
 }
 
-const envReport = validateServerEnvironment();
-const PORT = envReport.port;
-
 async function startServer() {
+  const { report: envReport } = validateStartupEnvironment(process.env);
+  const PORT = envReport.port;
   for (const warning of envReport.warnings) {
     console.warn(`[env-warning] ${warning}`);
   }
@@ -1374,5 +1454,8 @@ const isDirectRun =
   typeof process.argv[1] === 'string' && path.resolve(process.argv[1]) === __filename;
 
 if (isDirectRun) {
-  startServer();
+  startServer().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
 }
