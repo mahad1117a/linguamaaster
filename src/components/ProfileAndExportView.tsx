@@ -2,23 +2,20 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Award,
-  Check,
-  Code2,
-  Copy,
+  CheckCircle2,
   Download,
-  FileArchive,
   HardDrive,
   Moon,
   Pause,
   Play,
   Printer,
   RotateCcw,
+  Smartphone,
   Sun,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { APP_VERSION } from '../constants/version';
-import type { KotlinSourceFile } from '../data/kotlinBlueprint';
 import { LANGUAGE_CATALOG } from '../data/languages';
 import { loadVocabularyPack, removeVocabularyPackFromCache } from '../data/vocabLoader';
 import type {
@@ -41,6 +38,13 @@ import {
 import { computeRevisionAccuracy } from '../utils/sm2';
 import { calculateStudyStreak, summarizeLanguageMastery } from '../utils/studyMetrics';
 
+interface HostedApkStatus {
+  available: boolean;
+  downloadUrl: string;
+  fileName: string;
+  sizeBytes?: number;
+}
+
 interface ProfileAndExportViewProps {
   profile: UserProfile;
   revisions: RevisionItem[];
@@ -49,6 +53,11 @@ interface ProfileAndExportViewProps {
   dailyStats: DailyLearningStat[];
   packStatuses: Record<LanguageId, LanguagePackStatus>;
   customPacks: CustomCurriculumPack[];
+  isInstallable?: boolean;
+  isInstalled?: boolean;
+  isIOS?: boolean;
+  isAndroid?: boolean;
+  onInstallPwa?: () => Promise<boolean>;
   onUpdateProfile: (updated: UserProfile) => void;
   onUpdatePackStatus: (languageId: LanguageId, status: LanguagePackStatus['status'], progressPct: number) => void;
   onImportCustomPack: (pack: CustomCurriculumPack) => void;
@@ -66,6 +75,10 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
   dailyStats,
   packStatuses,
   customPacks,
+  isInstallable = false,
+  isInstalled = false,
+  isIOS = false,
+  onInstallPwa,
   onUpdateProfile,
   onUpdatePackStatus,
   onImportCustomPack,
@@ -74,10 +87,8 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
   onResetAllProgress,
   onReopenOnboarding,
 }) => {
-  const [subTab, setSubTab] = useState<'progress' | 'packs' | 'kotlin' | 'backup'>('progress');
-  const [kotlinFiles, setKotlinFiles] = useState<KotlinSourceFile[]>([]);
-  const [selectedKtIdx, setSelectedKtIdx] = useState(0);
-  const [copiedKt, setCopiedKt] = useState(false);
+  const [subTab, setSubTab] = useState<'progress' | 'packs' | 'install' | 'backup'>('progress');
+  const [apkStatus, setApkStatus] = useState<HostedApkStatus | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [pendingRestore, setPendingRestore] = useState<AppBackupPayload | null>(null);
@@ -85,12 +96,18 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
   const [busyPackId, setBusyPackId] = useState<LanguageId | null>(null);
 
   useEffect(() => {
-    if (subTab === 'kotlin' && kotlinFiles.length === 0) {
-      import('../data/kotlinBlueprint')
-        .then((mod) => setKotlinFiles(mod.KOTLIN_BLUEPRINT_FILES))
-        .catch(() => {});
-    }
-  }, [subTab, kotlinFiles.length]);
+    if (subTab !== 'install') return;
+    let active = true;
+    fetch('/api/android-apk-status')
+      .then((res) => (res.ok ? (res.json() as Promise<HostedApkStatus>) : null))
+      .then((data) => {
+        if (active && data) setApkStatus(data);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [subTab]);
 
   const handleDownloadPack = async (languageId: LanguageId, englishName: string) => {
     setBusyPackId(languageId);
@@ -224,39 +241,6 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
     }
   };
 
-  const handleDownloadApkWrapper = async () => {
-    const { downloadAndroidApkWrapperZip } = await import('./MobileInstallModal');
-    const origin =
-      typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
-        ? window.location.origin
-        : 'https://ais-pre-y6pj3sct6jgf5i2a5yms4b-991338881939.asia-southeast1.run.app';
-    await downloadAndroidApkWrapperZip(origin);
-  };
-
-  const handleDownloadKotlinZip = async () => {
-    const [{ default: JSZip }, { KOTLIN_BLUEPRINT_FILES }] = await Promise.all([
-      import('jszip'),
-      import('../data/kotlinBlueprint'),
-    ]);
-    const zip = new JSZip();
-    for (const file of KOTLIN_BLUEPRINT_FILES) {
-      zip.file(file.path, file.content);
-    }
-    zip.file(
-      'README.md',
-      `# LinguaMaster v${APP_VERSION} Android Studio Kotlin Project Blueprint\n\nOpen this folder in Android Studio Ladybug+ (JDK 17, Compile SDK 35).\nIncludes multi-module Gradle setup, Room 23-entity database, Repository & ViewModel starter architecture, OfflineSpeechManager, SM2Scheduler, and Jetpack Compose Material 3 UI.\n`
-    );
-    const blob = await zip.generateAsync({ type: 'blob' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'LinguaMaster-Android-Kotlin-Blueprint.zip';
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const activeKtFile = kotlinFiles[selectedKtIdx] ?? kotlinFiles[0];
-
   return (
     <div className="space-y-6">
       <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 no-print">
@@ -264,7 +248,7 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
           {[
             { id: 'progress' as const, label: 'Profile & Progress' },
             { id: 'packs' as const, label: 'Offline Language Packs' },
-            { id: 'kotlin' as const, label: 'Android & APK Export' },
+            { id: 'install' as const, label: 'Install Android App' },
             { id: 'backup' as const, label: 'Backup & Privacy' },
           ].map((tab) => (
             <button
@@ -609,86 +593,87 @@ export const ProfileAndExportView: React.FC<ProfileAndExportViewProps> = ({
         </div>
       )}
 
-      {/* 3. ANDROID KOTLIN ARCHITECTURE EXPORT */}
-      {subTab === 'kotlin' && (
+      {/* 3. DIRECT ANDROID & MOBILE APP INSTALL (NO SOURCE CODE / ZIP DOWNLOADS) */}
+      {subTab === 'install' && (
         <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-                <Code2 className="w-5 h-5 text-[#0D9488]" />
-                Android APK Wrapper &amp; Kotlin Architecture Bundle
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Download the ready-to-compile Android WebView APK Wrapper (includes Gradle + GitHub Actions workflow to build <code>app-debug.apk</code> in the cloud) or the 23-entity Room + Jetpack Compose Kotlin blueprint.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleDownloadApkWrapper}
-                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
-              >
-                <FileArchive className="w-4 h-4" />
-                Download APK Wrapper (.zip)
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadKotlinZip}
-                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0F294A] text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0"
-              >
-                <Download className="w-4 h-4" />
-                Download Kotlin Project (.zip)
-              </button>
-            </div>
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Smartphone className="w-5 h-5 text-[#0D9488]" />
+              Install LinguaMaster on Android &amp; Mobile
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+              Install LinguaMaster directly onto your phone as a standalone offline app with zero developer setup or ZIP files.
+            </p>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div className="lg:col-span-4 space-y-2 max-h-[420px] overflow-y-auto pe-1">
-              {kotlinFiles.map((file, idx) => (
+          {apkStatus?.available && (
+            <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50/60 dark:bg-teal-950/20 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Android APK Package Ready ({apkStatus.fileName})
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                  Download and open the signed `.apk` installer directly on your Android device.
+                </p>
+              </div>
+              <a
+                href={apkStatus.downloadUrl}
+                download={apkStatus.fileName}
+                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-4 h-4" />
+                Install APK File (.apk)
+              </a>
+            </div>
+          )}
+
+          <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-3">
+            {isInstalled ? (
+              <div className="flex items-center gap-2 text-sm font-medium text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="w-5 h-5 shrink-0" />
+                <span>LinguaMaster is already installed as a standalone app on this device.</span>
+              </div>
+            ) : isInstallable && onInstallPwa ? (
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Ready for 1-Tap Android Installation
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                    Adds LinguaMaster to your Android App Drawer and home screen as an offline WebAPK.
+                  </p>
+                </div>
                 <button
-                  key={file.path}
                   type="button"
                   onClick={() => {
-                    setSelectedKtIdx(idx);
-                    setCopiedKt(false);
+                    onInstallPwa();
                   }}
-                  className={`w-full min-h-[44px] p-3 rounded-xl border text-start transition-colors ${
-                    selectedKtIdx === idx
-                      ? 'border-[#0D9488] bg-[#0D9488]/10'
-                      : 'border-slate-200 dark:border-slate-800'
-                  }`}
+                  className="min-h-[44px] px-4 py-2 rounded-lg bg-[#0D9488] hover:bg-[#0F766E] text-white text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0"
                 >
-                  <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                    {file.path}
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">{file.module}</div>
+                  <Download className="w-4 h-4" />
+                  Install App on Android
                 </button>
-              ))}
-            </div>
-
-            <div className="lg:col-span-8 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                <span className="text-xs font-mono text-slate-700 dark:text-slate-300 truncate">
-                  {activeKtFile ? activeKtFile.path : 'Loading Kotlin blueprint...'}
-                </span>
-                {activeKtFile && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(activeKtFile.content)?.catch(() => {});
-                      setCopiedKt(true);
-                    }}
-                    className="min-h-[44px] px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-xs flex items-center gap-1"
-                  >
-                    {copiedKt ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copiedKt ? 'Copied' : 'Copy'}
-                  </button>
+              </div>
+            ) : isIOS ? (
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                On iPhone/iPad Safari: tap the <strong>Share</strong> button, then tap{' '}
+                <strong>Add to Home Screen</strong>.
+              </p>
+            ) : (
+              <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                <p>
+                  Open LinguaMaster in <strong>Android Chrome</strong>, tap the{' '}
+                  <strong>⋮</strong> browser menu, and choose <strong>Install app</strong> to install
+                  it directly onto your phone as a standalone offline Android app.
+                </p>
+                {apkStatus && !apkStatus.available && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    No standalone <code>.apk</code> binary is currently uploaded on this server; Chrome&apos;s{' '}
+                    <strong>Install app</strong> option installs the Android WebAPK package directly without needing a separate APK file.
+                  </p>
                 )}
               </div>
-              <pre className="p-4 text-xs font-mono overflow-x-auto max-h-[420px] bg-slate-950 text-slate-100 leading-relaxed">
-                {activeKtFile ? activeKtFile.content : '// Loading Kotlin files...'}
-              </pre>
-            </div>
+            )}
           </div>
         </div>
       )}

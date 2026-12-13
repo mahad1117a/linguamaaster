@@ -5,6 +5,86 @@ export interface StartupEnvReport {
   port: number;
 }
 
+const WEAK_SECRET_PATTERNS = [
+  'changeme',
+  'secret',
+  'default',
+  'password',
+  'linguamaster',
+  '123456',
+  'test',
+];
+
+function hasWeakSecretPattern(secret: string): boolean {
+  const lower = secret.toLowerCase();
+  return WEAK_SECRET_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+export function validateStrictSecurityConfig(
+  envSource: Record<string, string | undefined> = process.env
+): {
+  nodeEnv: string;
+  sessionSecret: string;
+  csrfSecret?: string;
+  allowedOrigins: string[];
+} {
+  const nodeEnv = envSource.NODE_ENV || 'development';
+  const isProd = nodeEnv === 'production';
+
+  const rawSessionSecret = envSource.SESSION_SECRET?.trim() ?? '';
+  if (!rawSessionSecret) {
+    if (isProd) {
+      throw new Error('[SECURITY_STARTUP_FATAL] Missing required secret: SESSION_SECRET');
+    }
+  } else {
+    if (rawSessionSecret.length < 32) {
+      throw new Error(
+        '[SECURITY_STARTUP_FATAL] SESSION_SECRET must be at least 32 characters (256-bit entropy).'
+      );
+    }
+    if (isProd && hasWeakSecretPattern(rawSessionSecret)) {
+      throw new Error(
+        '[SECURITY_STARTUP_FATAL] SESSION_SECRET contains a weak or predictable substring in production.'
+      );
+    }
+  }
+
+  const rawCsrfSecret = envSource.CSRF_SECRET?.trim();
+  if (rawCsrfSecret) {
+    if (rawCsrfSecret.length < 32) {
+      throw new Error(
+        '[SECURITY_STARTUP_FATAL] CSRF_SECRET must be at least 32 characters (256-bit entropy).'
+      );
+    }
+    if (isProd && hasWeakSecretPattern(rawCsrfSecret)) {
+      throw new Error(
+        '[SECURITY_STARTUP_FATAL] CSRF_SECRET contains a weak or predictable substring in production.'
+      );
+    }
+    if (rawSessionSecret && rawCsrfSecret === rawSessionSecret) {
+      throw new Error('[SECURITY_STARTUP_FATAL] SESSION_SECRET and CSRF_SECRET must be distinct.');
+    }
+  }
+
+  const allowedOrigins = (envSource.ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  if (isProd && allowedOrigins.some((o) => o === '*' || o.toLowerCase().startsWith('http://'))) {
+    throw new Error(
+      '[SECURITY_STARTUP_FATAL] ALLOWED_ORIGINS must not use wildcard (*) or insecure http:// in production.'
+    );
+  }
+
+  return {
+    nodeEnv,
+    sessionSecret: rawSessionSecret,
+    csrfSecret: rawCsrfSecret,
+    allowedOrigins,
+  };
+}
+
 export function validateServerEnvironment(): StartupEnvReport {
   const warnings: string[] = [];
   const nodeEnv = process.env.NODE_ENV || 'development';
@@ -15,14 +95,30 @@ export function validateServerEnvironment(): StartupEnvReport {
     warnings.push('PORT is invalid; falling back to 3000.');
   }
 
-  if (nodeEnv === 'production' && !process.env.SESSION_SECRET) {
+  const sessionSecret = process.env.SESSION_SECRET?.trim() ?? '';
+  if (nodeEnv === 'production' && !sessionSecret) {
     warnings.push(
       'SESSION_SECRET is not set; using an ephemeral per-process CSPRNG secret (sessions reset on restart).'
     );
-  } else if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length < 16) {
+  } else if (sessionSecret && sessionSecret.length < 16) {
     warnings.push(
       'SESSION_SECRET is shorter than 16 characters; ignoring weak value and using CSPRNG fallback.'
     );
+  } else if (sessionSecret && sessionSecret.length < 32) {
+    warnings.push('SESSION_SECRET should be at least 32 characters for full 256-bit entropy.');
+  } else if (nodeEnv === 'production' && sessionSecret && hasWeakSecretPattern(sessionSecret)) {
+    warnings.push('SESSION_SECRET contains a predictable word in production; rotate immediately.');
+  }
+
+  const allowedOriginsRaw = process.env.ALLOWED_ORIGINS?.trim();
+  if (allowedOriginsRaw) {
+    const origins = allowedOriginsRaw.split(',').map((o) => o.trim()).filter(Boolean);
+    if (origins.some((o) => o === '*')) {
+      warnings.push('ALLOWED_ORIGINS contains wildcard (*); restrict to explicit trusted hosts.');
+    }
+    if (nodeEnv === 'production' && origins.some((o) => o.toLowerCase().startsWith('http://'))) {
+      warnings.push('ALLOWED_ORIGINS contains insecure http:// origin in production.');
+    }
   }
 
   if (process.env.APP_URL) {

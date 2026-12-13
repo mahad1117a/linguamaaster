@@ -1,0 +1,225 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-13T14:23:11.358Z",
+    "component": {
+      "name": "linguamaster-academy",
+      "version": "4.0.1",
+      "type": "application"
+    }
+  },
+  "components": [
+    {
+      "name": "@tailwindcss/vite",
+      "version": "4.3.5",
+      "specRange": "^4.3.3",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "@vitejs/plugin-react",
+      "version": "6.3.1",
+      "specRange": "^6.1.1",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "dotenv",
+      "version": "17.4.2",
+      "specRange": "^17.2.3",
+      "scope": "required",
+      "license": "BSD-2-Clause"
+    },
+    {
+      "name": "exceljs",
+      "version": "4.4.0",
+      "specRange": "^4.4.0",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "express",
+      "version": "4.22.3",
+      "specRange": "^4.21.2",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "helmet",
+      "version": "8.3.1",
+      "specRange": "^8.1.0",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "jszip",
+      "version": "3.10.2",
+      "specRange": "^3.10.1",
+      "scope": "required",
+      "license": "(MIT OR GPL-3.0-or-later)"
+    },
+    {
+      "name": "lucide-react",
+      "version": "0.546.0",
+      "specRange": "^0.546.0",
+      "scope": "required",
+      "license": "ISC"
+    },
+    {
+      "name": "multer",
+      "version": "2.5.0",
+      "specRange": "^2.1.1",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "pdfjs-dist",
+      "version": "4.10.38",
+      "specRange": "^4.10.38",
+      "scope": "required",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "react",
+      "version": "19.3.1",
+      "specRange": "^19.0.1",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "react-dom",
+      "version": "19.3.1",
+      "specRange": "^19.0.1",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "vite",
+      "version": "8.4.2",
+      "specRange": "^8.3.0",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "zod",
+      "version": "4.6.7",
+      "specRange": "^4.6.7",
+      "scope": "required",
+      "license": "MIT"
+    },
+    {
+      "name": "@testing-library/jest-dom",
+      "version": "6.9.1",
+      "specRange": "^6.6.3",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "@testing-library/react",
+      "version": "16.3.3",
+      "specRange": "^16.3.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "@types/express",
+      "version": "4.17.25",
+      "specRange": "^4.17.21",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "@types/multer",
+      "version": "1.4.13",
+      "specRange": "^1.4.12",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "@types/node",
+      "version": "22.20.8",
+      "specRange": "^22.14.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "@types/react",
+      "version": "19.3.3",
+      "specRange": "^19.3.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "@types/react-dom",
+      "version": "19.3.0",
+      "specRange": "^19.3.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "@types/supertest",
+      "version": "6.0.3",
+      "specRange": "^6.0.3",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "autoprefixer",
+      "version": "10.7.1",
+      "specRange": "^10.4.21",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "esbuild",
+      "version": "0.25.12",
+      "specRange": "^0.25.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "jsdom",
+      "version": "26.1.0",
+      "specRange": "^26.1.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "supertest",
+      "version": "7.3.2",
+      "specRange": "^7.1.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "tailwindcss",
+      "version": "4.3.5",
+      "specRange": "^4.3.3",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "tsx",
+      "version": "4.23.16",
+      "specRange": "^4.21.0",
+      "scope": "optional",
+      "license": "MIT"
+    },
+    {
+      "name": "typescript",
+      "version": "5.9.3",
+      "specRange": "^5.8.3",
+      "scope": "optional",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "vitest",
+      "version": "4.1.12",
+      "specRange": "^4.1.12",
+      "scope": "optional",
+      "license": "MIT"
+    }
+  ]
+}

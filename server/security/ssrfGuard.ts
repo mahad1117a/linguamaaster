@@ -90,7 +90,7 @@ export function isPrivateOrReservedIp(ipRaw: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   return (
     a === 0 ||
     a === 10 ||
@@ -98,7 +98,12 @@ export function isPrivateOrReservedIp(ipRaw: string): boolean {
     (a === 100 && b >= 64 && b <= 127) || // CGNAT 100.64.0.0/10
     (a === 169 && b === 254) || // Link-local & cloud metadata
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) || // IETF Protocol Assignments 192.0.0.0/24
+    (a === 192 && b === 0 && c === 2) || // TEST-NET-1 192.0.2.0/24
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) || // Benchmarking 198.18.0.0/15
+    (a === 198 && b === 51 && c === 100) || // TEST-NET-2 198.51.100.0/24
+    (a === 203 && b === 0 && c === 113) || // TEST-NET-3 203.0.113.0/24
     a >= 224 // Multicast / reserved
   );
 }

@@ -57,6 +57,8 @@ function isHttpsRequest(req: Request): boolean {
 export class SessionManager {
   private readonly secretKey: Buffer;
   private readonly ttlMs: number;
+  private readonly revokedSessionIds = new Map<string, number>();
+  private static readonly MAX_REVOKED_ENTRIES = 10_000;
 
   constructor(options: SessionManagerOptions = {}) {
     const envSecret = options.secret ?? process.env.SESSION_SECRET?.trim();
@@ -67,6 +69,37 @@ export class SessionManager {
       this.secretKey = crypto.randomBytes(32);
     }
     this.ttlMs = options.ttlMs ?? DEFAULT_SESSION_TTL_MS;
+  }
+
+  private pruneRevoked(now = Date.now()): void {
+    for (const [sid, exp] of this.revokedSessionIds.entries()) {
+      if (exp <= now) {
+        this.revokedSessionIds.delete(sid);
+      }
+    }
+    while (this.revokedSessionIds.size > SessionManager.MAX_REVOKED_ENTRIES) {
+      const oldest = this.revokedSessionIds.keys().next().value;
+      if (!oldest) break;
+      this.revokedSessionIds.delete(oldest);
+    }
+  }
+
+  revokeSession(sessionId: string, expiresAt = Date.now() + this.ttlMs): void {
+    if (!sessionId) return;
+    this.revokedSessionIds.set(sessionId, expiresAt);
+    if (this.revokedSessionIds.size > SessionManager.MAX_REVOKED_ENTRIES) {
+      this.pruneRevoked();
+    }
+  }
+
+  isRevoked(sessionId: string, now = Date.now()): boolean {
+    const exp = this.revokedSessionIds.get(sessionId);
+    if (exp === undefined) return false;
+    if (exp <= now) {
+      this.revokedSessionIds.delete(sessionId);
+      return false;
+    }
+    return true;
   }
 
   private signPayload(encodedPayload: string): string {
@@ -132,6 +165,9 @@ export class SessionManager {
       if (parsed.exp <= now) {
         return null;
       }
+      if (this.isRevoked(parsed.sid, now)) {
+        return null;
+      }
       return {
         sessionId: parsed.sid,
         csrfToken: this.deriveCsrfToken(parsed.sid),
@@ -173,6 +209,35 @@ export class SessionManager {
     return context;
   }
 
+  rotateSession(
+    req: Request,
+    res: Response
+  ): { previousSessionId: string | null; active: SessionContext } {
+    const existing = this.readSessionFromRequest(req);
+    if (existing) {
+      this.revokeSession(existing.sessionId, existing.expiresAt);
+    }
+    const active = this.issueSessionCookies(req, res);
+    return {
+      previousSessionId: existing?.sessionId ?? null,
+      active,
+    };
+  }
+
+  clearSessionCookies(req: Request, res: Response): void {
+    const https = isHttpsRequest(req);
+    const common = ['Path=/', 'Max-Age=0'];
+    if (https) {
+      common.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      common.push('SameSite=Lax');
+    }
+    res.setHeader('Set-Cookie', [
+      `${SESSION_COOKIE_NAME}=; HttpOnly; ${common.join('; ')}`,
+      `${CSRF_COOKIE_NAME}=; ${common.join('; ')}`,
+    ]);
+  }
+
   verifyCsrf(req: Request, session: SessionContext): boolean {
     const headerToken =
       typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'].trim() : '';
@@ -185,10 +250,14 @@ export interface AuthenticatedRequest extends Request {
   sessionContext?: SessionContext;
 }
 
-export function requireSessionAndCsrf(manager: SessionManager) {
+export function requireSessionAndCsrf(
+  manager: SessionManager,
+  onFailure?: (req: AuthenticatedRequest, reason: 'SESSION_REQUIRED' | 'CSRF_INVALID') => void
+) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     const session = manager.readSessionFromRequest(req);
     if (!session) {
+      onFailure?.(req, 'SESSION_REQUIRED');
       res.status(401).json({
         error: 'Active document session required or expired. Refreshing session token.',
         code: 'SESSION_REQUIRED',
@@ -197,6 +266,7 @@ export function requireSessionAndCsrf(manager: SessionManager) {
     }
 
     if (!manager.verifyCsrf(req, session)) {
+      onFailure?.(req, 'CSRF_INVALID');
       res.status(403).json({
         error: 'Missing or invalid CSRF protection token.',
         code: 'CSRF_INVALID',

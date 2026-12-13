@@ -47,6 +47,32 @@ function isSuspiciousZipPath(entryName: string): boolean {
   return entryName.split(/[/\\]/).some((p) => p === '..');
 }
 
+const DANGEROUS_ARCHIVE_ENTRY_PATTERNS = [
+  /vbaproject\.bin$/i,
+  /\.exe$/i,
+  /\.dll$/i,
+  /\.scr$/i,
+  /\.js$/i,
+  /\.vbs$/i,
+  /\.ps1$/i,
+  /\.bat$/i,
+  /\.sh$/i,
+];
+
+function isDangerousArchiveEntry(entryName: string): boolean {
+  const normalized = entryName.replace(/\\/g, '/').toLowerCase();
+  return DANGEROUS_ARCHIVE_ENTRY_PATTERNS.some((rx) => rx.test(normalized));
+}
+
+function assertSafeOoxmlXml(xml: string, label: string): void {
+  if (/<!DOCTYPE/i.test(xml) || /<!ENTITY/i.test(xml)) {
+    throw new DocumentParsingError(
+      'CORRUPTED_FILE',
+      `${label} contains rejected XML DOCTYPE or ENTITY declarations.`
+    );
+  }
+}
+
 async function parseOfficeZip(bytes: Uint8Array, label: 'DOCX' | 'XLSX' | 'PPTX') {
   const { default: JSZip } = await import('jszip');
   let zip;
@@ -80,6 +106,12 @@ async function parseOfficeZip(bytes: Uint8Array, label: 'DOCX' | 'XLSX' | 'PPTX'
       throw new DocumentParsingError(
         'CORRUPTED_FILE',
         `${label} archive contains unsafe entry paths.`
+      );
+    }
+    if (!entry.dir && isDangerousArchiveEntry(entry.name)) {
+      throw new DocumentParsingError(
+        'CORRUPTED_FILE',
+        `${label} archive contains a blocked macro or executable payload.`
       );
     }
     const internal = entry as unknown as { _data?: { uncompressedSize?: number } };
@@ -174,6 +206,7 @@ async function extractDocxClient(bytes: Uint8Array) {
     );
   }
   const xml = new TextDecoder('utf-8').decode(rawBytes);
+  assertSafeOoxmlXml(xml, 'DOCX');
   const paragraphMatches = xml.match(/<w:p[\s\S]*?<\/w:p>/g) ?? [];
   const blocks: string[] = [];
   for (const pXml of paragraphMatches) {
@@ -194,7 +227,15 @@ async function extractDocxClient(bytes: Uint8Array) {
 }
 
 async function extractXlsxClient(bytes: Uint8Array) {
-  await parseOfficeZip(bytes, 'XLSX');
+  const zip = await parseOfficeZip(bytes, 'XLSX');
+  for (const [entryName, file] of Object.entries(zip.files)) {
+    if (file.dir || !entryName.toLowerCase().endsWith('.xml')) continue;
+    const chunk = await file.async('uint8array');
+    if (chunk.byteLength > MAX_DECOMPRESSED_XML_BYTES) {
+      throw new DocumentParsingError('CORRUPTED_FILE', 'XLSX XML entry exceeds safe 25 MB limit.');
+    }
+    assertSafeOoxmlXml(new TextDecoder('utf-8').decode(chunk), 'XLSX');
+  }
   postProgress('extracting', 50, 'Loading Excel worksheets in worker...');
   const ExcelJS = await import('exceljs');
   const workbook = new ExcelJS.Workbook();
@@ -268,6 +309,7 @@ async function extractPptxClient(bytes: Uint8Array) {
     const slideNum = slidePath.match(/slide(\d+)\.xml/)?.[1] ?? String(i + 1);
     const rawBytes = await zip.file(slidePath)!.async('uint8array');
     const xml = new TextDecoder('utf-8').decode(rawBytes);
+    assertSafeOoxmlXml(xml, 'PPTX');
     const runs = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)].map((m) =>
       decodeXmlEntities(m[1])
     );

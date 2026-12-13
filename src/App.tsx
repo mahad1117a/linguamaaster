@@ -87,6 +87,9 @@ const DocumentLabView = lazy(() =>
 const ProfileAndExportView = lazy(() =>
   import('./components/ProfileAndExportView').then((m) => ({ default: m.ProfileAndExportView }))
 );
+const MobileInstallModal = lazy(() =>
+  import('./components/MobileInstallModal').then((m) => ({ default: m.MobileInstallModal }))
+);
 
 type MainTab = 'home' | 'learn' | 'vocabulary' | 'practice' | 'documents' | 'profile';
 
@@ -105,6 +108,7 @@ export default function App() {
     'all' | 'placement' | 'vocab-drill' | 'vocab-match' | CEFRLevel
   >('all');
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
+  const [installModalOpen, setInstallModalOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [swUpdateReg, setSwUpdateReg] = useState<ServiceWorkerRegistration | null>(null);
 
@@ -113,7 +117,7 @@ export default function App() {
   const [focusRunning, setFocusRunning] = useState(false);
 
   const isOnline = useOnlineStatus();
-  const { isInstallable, isInstalled, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -698,10 +702,16 @@ export default function App() {
                       Offline Mode
                     </span>
                   )}
-                  {isInstallable && !isInstalled && (
+                  {!isInstalled && (
                     <button
                       type="button"
-                      onClick={install}
+                      onClick={() => {
+                        if (isInstallable) {
+                          install();
+                        } else {
+                          setInstallModalOpen(true);
+                        }
+                      }}
                       className="px-2.5 py-1.5 min-h-[44px] md:min-h-[34px] rounded-md border border-[#1D4ED8] text-[#1D4ED8] dark:text-blue-400 font-medium flex items-center gap-1 whitespace-nowrap shrink-0"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -1048,6 +1058,11 @@ export default function App() {
                       dailyStats={state.dailyStats}
                       packStatuses={state.packStatuses}
                       customPacks={state.customPacks}
+                      isInstallable={isInstallable}
+                      isInstalled={isInstalled}
+                      isIOS={isIOS}
+                      isAndroid={isAndroid}
+                      onInstallPwa={install}
                       onUpdateProfile={updateProfile}
                       onUpdatePackStatus={(languageId, status, progressPct) => {
                         setState((prev) => ({
@@ -1105,7 +1120,7 @@ export default function App() {
 
             <Footer />
 
-            {/* Lazy-loaded QuickJumpModal: 0 KB on initial boot when closed */}
+            {/* Lazy-loaded QuickJumpModal & MobileInstallModal: 0 KB on initial boot when closed */}
             {quickJumpOpen && (
               <Suspense fallback={null}>
                 <QuickJumpModal
@@ -1119,6 +1134,18 @@ export default function App() {
                     updateProfile({ ...state.profile, activeLanguageId: id });
                   }}
                   onAddToRevision={handleAddToRevision}
+                />
+              </Suspense>
+            )}
+            {installModalOpen && (
+              <Suspense fallback={null}>
+                <MobileInstallModal
+                  open={installModalOpen}
+                  onClose={() => setInstallModalOpen(false)}
+                  isInstallable={isInstallable}
+                  isInstalled={isInstalled}
+                  isIOS={isIOS}
+                  onInstallPwa={install}
                 />
               </Suspense>
             )}

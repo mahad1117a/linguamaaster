@@ -524,7 +524,7 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
     expect(screen.getByText(/CEFR B2/i)).toBeInTheDocument();
   });
 
-  it('renders MobileInstallModal with 1-tap PWA install and Android APK Wrapper download options', () => {
+  it('renders MobileInstallModal and Profile Install Android App tab with direct install and zero APK/Kotlin source code downloads', () => {
     const onInstallPwa = vi.fn().mockResolvedValue(true);
     const { unmount } = render(
       <MobileInstallModal
@@ -537,9 +537,9 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
       />
     );
 
-    expect(screen.getByText(/Install LinguaMaster on Mobile \/ Get APK/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Download APK Wrapper Project \(\.zip\)/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Copy App URL for PWABuilder/i })).toBeInTheDocument();
+    expect(screen.getByText(/Install LinguaMaster App/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Download APK Wrapper Project/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/PWABuilder/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Install App on This Device/i }));
     expect(onInstallPwa).toHaveBeenCalledTimes(1);
@@ -554,6 +554,9 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
         dailyStats={[]}
         packStatuses={def.packStatuses}
         customPacks={[]}
+        isInstallable={true}
+        isInstalled={false}
+        onInstallPwa={onInstallPwa}
         onUpdateProfile={vi.fn()}
         onUpdatePackStatus={vi.fn()}
         onImportCustomPack={vi.fn()}
@@ -563,9 +566,13 @@ describe('LinguaMaster UI Workspaces & Interactive Flows', () => {
       />
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /Android & APK Export/i }));
-    expect(screen.getByRole('button', { name: /Download APK Wrapper \(\.zip\)/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Download Kotlin Project \(\.zip\)/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Install Android App/i }));
+    const installBtn = screen.getByRole('button', { name: /Install App on Android/i });
+    expect(installBtn).toBeInTheDocument();
+    fireEvent.click(installBtn);
+    expect(onInstallPwa).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: /Download APK Wrapper/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Download Kotlin Project/i })).not.toBeInTheDocument();
   });
 
   it('catches runtime render errors in ErrorBoundary and omits removed backup reminder / pack badge on Dashboard', () => {

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import multer from 'multer';
@@ -11,6 +12,7 @@ import type { ExtractedDocument, ProviderKind } from './server/ai/AIProvider.ts'
 import { extractDocumentFromBuffer, sanitizeFileName } from './server/documents/extractor.ts';
 import { validateServerEnvironment } from './server/security/envCheck.ts';
 import { parseValidatedFallbackDocument } from './server/security/fallbackSchema.ts';
+import { generateCorrelationId, logSecurityEvent } from './server/security/logger.ts';
 import {
   BoundedMemoryRateLimitStore,
   ConcurrencyLimiter,
@@ -18,6 +20,7 @@ import {
   type RateLimitDecision,
   type RateLimitLayerSpec,
 } from './server/security/rateLimiter.ts';
+import { sanitizeParsedJson } from './server/security/sanitizer.ts';
 import {
   type AuthenticatedRequest,
   requireSessionAndCsrf,
@@ -202,11 +205,7 @@ export function createApp(options: CreateAppOptions = {}) {
   // Request correlation ID
   app.use((req: RequestWithId, res, next) => {
     const incoming = req.headers['x-request-id'];
-    const validIncoming =
-      typeof incoming === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(incoming)
-        ? incoming
-        : undefined;
-    const reqId = validIncoming ?? crypto.randomUUID();
+    const reqId = generateCorrelationId(typeof incoming === 'string' ? incoming : undefined);
     req.requestId = reqId;
     res.setHeader('X-Request-Id', reqId);
     next();
@@ -258,21 +257,29 @@ export function createApp(options: CreateAppOptions = {}) {
   );
 
   app.use((_req, res, next) => {
-    res.setHeader('Permissions-Policy', 'microphone=(self), geolocation=(), camera=()');
+    res.setHeader(
+      'Permissions-Policy',
+      'microphone=(self), geolocation=(), camera=(), payment=(), usb=()'
+    );
     next();
   });
 
-  // Strict trusted-origin CORS for /api routes (no wildcard CORS, supports credentials)
-  app.use('/api', (req, res, next) => {
+  // Strict trusted-origin CORS & Referer validation for /api routes (no wildcard CORS, supports credentials)
+  app.use('/api', (req: RequestWithId, res, next) => {
     const origin = req.headers.origin;
+    const allowedHosts = getAllowedOrigins(req.headers.host);
     if (origin) {
       try {
         const parsed = new URL(origin);
-        const allowedHosts = getAllowedOrigins(req.headers.host);
         const originHost = parsed.host.toLowerCase();
         const isLocalhost =
           parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
         if (!allowedHosts.has(originHost) && !isLocalhost) {
+          logSecurityEvent('warn', 'CSRF_VIOLATION', req.requestId ?? 'unknown', {
+            reason: 'UNTRUSTED_ORIGIN',
+            origin,
+            path: req.path,
+          });
           res.status(403).json({ error: 'Cross-origin request blocked by server policy.' });
           return;
         }
@@ -289,7 +296,38 @@ export function createApp(options: CreateAppOptions = {}) {
           'X-CSRF-Token, X-Request-Id, Retry-After'
         );
       } catch {
+        logSecurityEvent('warn', 'CSRF_VIOLATION', req.requestId ?? 'unknown', {
+          reason: 'MALFORMED_ORIGIN',
+          path: req.path,
+        });
         res.status(403).json({ error: 'Invalid request origin.' });
+        return;
+      }
+    } else if (
+      (req.method === 'POST' || req.method === 'DELETE' || req.method === 'PUT' || req.method === 'PATCH') &&
+      typeof req.headers.referer === 'string' &&
+      req.headers.referer.trim().length > 0
+    ) {
+      // Fallback Referer check on mutating requests when Origin is omitted
+      try {
+        const refUrl = new URL(req.headers.referer);
+        const refHost = refUrl.host.toLowerCase();
+        const isLocalhost =
+          refUrl.hostname === 'localhost' || refUrl.hostname === '127.0.0.1';
+        if (!allowedHosts.has(refHost) && !isLocalhost) {
+          logSecurityEvent('warn', 'CSRF_VIOLATION', req.requestId ?? 'unknown', {
+            reason: 'UNTRUSTED_REFERER',
+            path: req.path,
+          });
+          res.status(403).json({ error: 'Cross-origin referer blocked by server policy.' });
+          return;
+        }
+      } catch {
+        logSecurityEvent('warn', 'CSRF_VIOLATION', req.requestId ?? 'unknown', {
+          reason: 'MALFORMED_REFERER',
+          path: req.path,
+        });
+        res.status(403).json({ error: 'Invalid request referer.' });
         return;
       }
     }
@@ -317,8 +355,8 @@ export function createApp(options: CreateAppOptions = {}) {
       next();
       return;
     }
-    if (req.path === '/session') {
-      // Allow empty body or application/json for POST /api/session minting
+    if (req.path === '/session' || req.path === '/session/revoke') {
+      // Allow empty body or application/json for POST /api/session minting & revocation
       if (contentType && !contentType.includes('application/json')) {
         res.status(415).json({
           error: 'Unsupported Content-Type. Expected application/json.',
@@ -349,6 +387,23 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.use(express.json({ limit: '512kb' }));
 
+  // Strip prototype-pollution vectors (__proto__, constructor, prototype) and excess JSON depth
+  app.use('/api', (req: RequestWithId, res, next) => {
+    if (req.body && typeof req.body === 'object') {
+      try {
+        req.body = sanitizeParsedJson(req.body);
+      } catch {
+        logSecurityEvent('warn', 'INPUT_VALIDATION_FAILED', req.requestId ?? 'unknown', {
+          reason: 'JSON_MAX_DEPTH_EXCEEDED',
+          path: req.path,
+        });
+        res.status(400).json({ error: 'JSON payload exceeds maximum safe nesting depth.' });
+        return;
+      }
+    }
+    next();
+  });
+
   function getClientIp(req: Request): string {
     return req.ip || req.socket.remoteAddress || 'local';
   }
@@ -368,6 +423,12 @@ export function createApp(options: CreateAppOptions = {}) {
     );
     applyRateLimitHeaders(res, decision);
     if (!decision.allowed) {
+      logSecurityEvent(
+        'warn',
+        'RATE_LIMIT_EXCEEDED',
+        (req as RequestWithId).requestId ?? 'unknown',
+        { routeKey, retryAfterSeconds: decision.retryAfterSeconds }
+      );
       res.status(429).json({
         error: message,
         retryAfterSeconds: decision.retryAfterSeconds,
@@ -424,6 +485,12 @@ export function createApp(options: CreateAppOptions = {}) {
     const result = rateLimitStore.consumeLayered(layers);
     applyRateLimitHeaders(res, result.decision);
     if (!result.allowed) {
+      logSecurityEvent(
+        'warn',
+        'RATE_LIMIT_EXCEEDED',
+        (req as RequestWithId).requestId ?? 'unknown',
+        { routeKey, retryAfterSeconds: result.decision.retryAfterSeconds }
+      );
       res.status(429).json({
         error: message,
         retryAfterSeconds: result.decision.retryAfterSeconds,
@@ -435,6 +502,54 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, apiKeyRequired: false });
+  });
+
+  function resolveHostedApkPath(): { filePath: string; sizeBytes: number } | null {
+    const candidates = [
+      path.join(__dirname, 'public', 'downloads', 'LinguaMaster.apk'),
+      path.join(__dirname, 'dist', 'downloads', 'LinguaMaster.apk'),
+    ];
+    for (const candidate of candidates) {
+      try {
+        const stat = fs.statSync(candidate);
+        if (stat.isFile() && stat.size >= 1024) {
+          const fd = fs.openSync(candidate, 'r');
+          try {
+            const header = Buffer.alloc(2);
+            fs.readSync(fd, header, 0, 2, 0);
+            if (header[0] === 0x50 && header[1] === 0x4b) {
+              return { filePath: candidate, sizeBytes: stat.size };
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+      } catch {
+        // file not present
+      }
+    }
+    return null;
+  }
+
+  app.get('/api/android-apk-status', (_req, res) => {
+    const hosted = resolveHostedApkPath();
+    res.json({
+      available: Boolean(hosted),
+      downloadUrl: '/downloads/LinguaMaster.apk',
+      fileName: 'LinguaMaster-v4.0.1.apk',
+      sizeBytes: hosted?.sizeBytes ?? 0,
+    });
+  });
+
+  app.get('/downloads/LinguaMaster.apk', (_req, res) => {
+    const hosted = resolveHostedApkPath();
+    if (!hosted) {
+      res.status(404).json({ error: 'Standalone APK binary is not hosted on this server.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="LinguaMaster-v4.0.1.apk"');
+    res.sendFile(hosted.filePath);
   });
 
   // Issues or validates signed anonymous session cookie + CSRF token with IP creation cap
@@ -466,7 +581,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
     }
     const active = sessionManager.issueSessionCookies(req, res, existing ?? undefined);
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'no-store, private');
     res.json({
       sessionActive: true,
       csrfToken: active.csrfToken,
@@ -474,7 +589,7 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  app.post('/api/session', (req, res) => {
+  app.post('/api/session', (req: RequestWithId, res) => {
     if (
       !enforceIpOnlyRateLimit(
         req,
@@ -486,13 +601,47 @@ export function createApp(options: CreateAppOptions = {}) {
     ) {
       return;
     }
-    const active = sessionManager.issueSessionCookies(req, res);
-    res.setHeader('Cache-Control', 'no-store');
+    const { previousSessionId, active } = sessionManager.rotateSession(req, res);
+    if (previousSessionId) {
+      logSecurityEvent('info', 'SESSION_ROTATED', req.requestId ?? 'unknown', {
+        rotated: true,
+      });
+    }
+    res.setHeader('Cache-Control', 'no-store, private');
     res.json({
       sessionActive: true,
       csrfToken: active.csrfToken,
       expiresAt: active.expiresAt,
     });
+  });
+
+  app.post('/api/session/revoke', (req: RequestWithId, res) => {
+    const existing = sessionManager.readSessionFromRequest(req);
+    if (existing) {
+      if (!sessionManager.verifyCsrf(req, existing)) {
+        logSecurityEvent('warn', 'CSRF_VIOLATION', req.requestId ?? 'unknown', {
+          path: '/api/session/revoke',
+          reason: 'CSRF_INVALID',
+        });
+        res.status(403).json({
+          error: 'Missing or invalid CSRF protection token.',
+          code: 'CSRF_INVALID',
+        });
+        return;
+      }
+      sessionManager.revokeSession(existing.sessionId, existing.expiresAt);
+      for (const [docId, entry] of documentStore.entries()) {
+        if (entry.ownerSessionId === existing.sessionId) {
+          documentStore.delete(docId);
+        }
+      }
+      logSecurityEvent('info', 'SESSION_REVOKED', req.requestId ?? 'unknown', {
+        revoked: true,
+      });
+    }
+    sessionManager.clearSessionCookies(req, res);
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.json({ revoked: Boolean(existing) });
   });
 
   app.get('/api/ai/status', async (req, res) => {
@@ -525,7 +674,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       sessionManager.issueSessionCookies(req, res, existing ?? undefined);
       const status = await aiService.getStatus();
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store, private');
       res.json(status);
     } catch {
       res.status(500).json({
@@ -731,7 +880,14 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  const sessionAndCsrfGuard = requireSessionAndCsrf(sessionManager);
+  const sessionAndCsrfGuard = requireSessionAndCsrf(sessionManager, (req, reason) => {
+    logSecurityEvent(
+      'warn',
+      reason === 'CSRF_INVALID' ? 'CSRF_VIOLATION' : 'AUTH_FAILURE',
+      (req as RequestWithId).requestId ?? 'unknown',
+      { path: req.path, reason }
+    );
+  });
 
   app.post(
     '/api/documents/analyze',
@@ -798,6 +954,10 @@ export function createApp(options: CreateAppOptions = {}) {
         const ext = path.extname(safeName).toLowerCase();
         const fileType = ALLOWED_EXTENSIONS.get(ext);
         if (!fileType) {
+          logSecurityEvent('warn', 'UPLOAD_REJECTED', (req as RequestWithId).requestId ?? 'unknown', {
+            reason: 'UNSUPPORTED_EXTENSION',
+            ext,
+          });
           res.status(400).json({
             error: 'Unsupported file format. Accepted formats: .pdf, .docx, .xlsx, .pptx.',
           });
@@ -806,6 +966,10 @@ export function createApp(options: CreateAppOptions = {}) {
 
         const mime = (req.file.mimetype || '').toLowerCase();
         if (mime && !ALLOWED_MIMES[fileType].has(mime)) {
+          logSecurityEvent('warn', 'UPLOAD_REJECTED', (req as RequestWithId).requestId ?? 'unknown', {
+            reason: 'MIME_MISMATCH',
+            fileType,
+          });
           res.status(400).json({
             error: `Unsupported MIME type "${mime}" for .${fileType} upload.`,
           });
@@ -813,6 +977,10 @@ export function createApp(options: CreateAppOptions = {}) {
         }
 
         if (!hasValidMagicSignature(req.file.buffer, fileType)) {
+          logSecurityEvent('warn', 'UPLOAD_REJECTED', (req as RequestWithId).requestId ?? 'unknown', {
+            reason: 'MAGIC_SIGNATURE_MISMATCH',
+            fileType,
+          });
           res.status(400).json({
             error: `The uploaded file content does not match a valid .${fileType} binary signature.`,
           });
@@ -872,7 +1040,7 @@ export function createApp(options: CreateAppOptions = {}) {
         });
 
         if (!res.writableEnded) {
-          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Cache-Control', 'no-store, private');
           res.json({
             document: extracted,
             analysis,
@@ -880,9 +1048,18 @@ export function createApp(options: CreateAppOptions = {}) {
         }
       } catch (err) {
         if (!res.writableEnded) {
+          const msg = err instanceof Error ? err.message : '';
+          if (/xxe|doctype|entity|macro|executable|expansion|entries|25 mb/i.test(msg)) {
+            logSecurityEvent(
+              'warn',
+              /xxe|doctype|entity/i.test(msg) ? 'XXE_BLOCKED' : 'ARCHIVE_BOMB_BLOCKED',
+              (req as RequestWithId).requestId ?? 'unknown',
+              { reason: msg.slice(0, 120) }
+            );
+          }
           const safeMessage =
             err instanceof Error &&
-            /password|encrypted|invalid|corrupt|slides|missing|limit|timed out|cancelled|stopped|worksheets|suspicious/i.test(
+            /password|encrypted|invalid|corrupt|slides|missing|limit|timed out|cancelled|stopped|worksheets|suspicious|macro|executable|xxe|doctype/i.test(
               err.message
             )
               ? err.message
@@ -939,6 +1116,12 @@ export function createApp(options: CreateAppOptions = {}) {
         if (storedEntry.expiresAt <= Date.now()) {
           documentStore.delete(docId);
         } else if (storedEntry.ownerSessionId !== req.sessionContext!.sessionId) {
+          logSecurityEvent(
+            'warn',
+            'AUTHORIZATION_DENIED',
+            (req as RequestWithId).requestId ?? 'unknown',
+            { path: req.path, resource: 'document', action: 'ask' }
+          );
           res.status(403).json({
             error: 'Access denied: this document belongs to another session.',
           });
@@ -987,7 +1170,7 @@ export function createApp(options: CreateAppOptions = {}) {
         externalTransferConfirmed,
       });
 
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store, private');
       res.json(result);
     } catch {
       res.status(500).json({
@@ -1022,6 +1205,12 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     if (entry.ownerSessionId !== req.sessionContext!.sessionId) {
+      logSecurityEvent(
+        'warn',
+        'AUTHORIZATION_DENIED',
+        (req as RequestWithId).requestId ?? 'unknown',
+        { path: req.path, resource: 'document', action: 'delete' }
+      );
       res.status(403).json({
         error: 'Access denied: cannot delete a document owned by another session.',
         deleted: false,
@@ -1030,6 +1219,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     const existed = documentStore.delete(id);
+    res.setHeader('Cache-Control', 'no-store, private');
     res.json({ deleted: existed });
   });
 

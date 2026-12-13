@@ -144,6 +144,31 @@ function isSuspiciousZipEntryPath(entryName: string): boolean {
   return parts.some((p) => p === '..');
 }
 
+const DANGEROUS_ARCHIVE_ENTRY_PATTERNS = [
+  /vbaproject\.bin$/i,
+  /\.exe$/i,
+  /\.dll$/i,
+  /\.scr$/i,
+  /\.js$/i,
+  /\.vbs$/i,
+  /\.ps1$/i,
+  /\.bat$/i,
+  /\.sh$/i,
+];
+
+function isDangerousArchiveEntry(entryName: string): boolean {
+  const normalized = entryName.replace(/\\/g, '/').toLowerCase();
+  return DANGEROUS_ARCHIVE_ENTRY_PATTERNS.some((rx) => rx.test(normalized));
+}
+
+function assertSafeOoxmlXml(xml: string, contextLabel: string): void {
+  if (/<!DOCTYPE/i.test(xml) || /<!ENTITY/i.test(xml)) {
+    throw new Error(
+      `Invalid ${contextLabel}: XXE DOCTYPE/ENTITY declarations in XML payloads are rejected.`
+    );
+  }
+}
+
 async function validateAndLoadOfficeZip(
   buffer: Buffer,
   formatLabel: 'DOCX' | 'XLSX' | 'PPTX',
@@ -184,6 +209,11 @@ async function validateAndLoadOfficeZip(
   for (const entry of entries) {
     if (isSuspiciousZipEntryPath(entry.name)) {
       throw new Error(`Invalid ${formatLabel} archive: suspicious entry path rejected.`);
+    }
+    if (!entry.dir && isDangerousArchiveEntry(entry.name)) {
+      throw new Error(
+        `Invalid ${formatLabel} archive: embedded macro or executable payload rejected (${sanitizeFileName(entry.name)}).`
+      );
     }
     const internal = entry as unknown as { _data?: { uncompressedSize?: number } };
     const uSize = internal._data?.uncompressedSize;
@@ -309,6 +339,7 @@ async function extractDocxUnits(
     throw new Error('Invalid DOCX archive: decompressed XML content exceeds safe 25 MB limit.');
   }
   const xml = new TextDecoder('utf-8').decode(rawBytes);
+  assertSafeOoxmlXml(xml, 'DOCX');
 
   const blocks: string[] = [];
   const tablePlaceholders: string[] = [];
@@ -401,6 +432,8 @@ async function extractXlsxUnits(
     if (xmlByteSum > MAX_DECOMPRESSED_XML_BYTES) {
       throw new Error('Invalid XLSX archive: decompressed XML exceeds safe 25 MB limit.');
     }
+    const xmlStr = new TextDecoder('utf-8').decode(chunk);
+    assertSafeOoxmlXml(xmlStr, 'XLSX');
   }
 
   throwIfAborted(signal);
@@ -495,6 +528,7 @@ async function extractPptxUnits(
       throw new Error('Invalid PPTX archive: decompressed XML content exceeds safe 25 MB limit.');
     }
     const xml = new TextDecoder('utf-8').decode(rawBytes);
+    assertSafeOoxmlXml(xml, 'PPTX');
     const textRuns = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)].map((m) =>
       decodeXmlEntities(m[1])
     );

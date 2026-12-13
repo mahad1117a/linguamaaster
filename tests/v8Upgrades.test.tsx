@@ -260,10 +260,10 @@ describe('LinguaMaster V8 Architecture, UX & A11y Upgrades', () => {
     // Switch to SM-2 Revision and verify Hard Cards counter + Space/3 keyboard shortcuts
     fireEvent.click(screen.getByRole('button', { name: /SM-2 Revision/i }));
     expect(screen.getByText(/Hard Cards/i)).toBeInTheDocument();
-    expect(screen.getByText(/Keyboard:/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Reveal Meaning & Example \(Space\)/i })).toBeInTheDocument();
 
     fireEvent.keyDown(window, { code: 'Space', key: ' ' });
-    expect(screen.getByRole('button', { name: /Good \(4\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Good \[3\]/i })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: '3' });
     expect(onReviewCard).toHaveBeenCalledWith(dueCard.id, 4, expect.any(Number));
     unmount();
@@ -306,7 +306,7 @@ describe('LinguaMaster V8 Architecture, UX & A11y Upgrades', () => {
     expect(screen.getByRole('button', { name: /^English$/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /اردو \(RTL\)/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Side-by-Side/i })).toBeInTheDocument();
-    expect(screen.getByText(/Common Mistakes to Avoid/i)).toBeInTheDocument();
+    expect(screen.getByText(/Common Mistakes Warning/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /اردو \(RTL\)/i }));
     expect(document.querySelector('[lang="ur"][dir="rtl"]')).not.toBeNull();
@@ -323,10 +323,11 @@ describe('LinguaMaster V8 Architecture, UX & A11y Upgrades', () => {
       />
     );
 
-    expect(screen.getByRole('button', { name: /0\.65x \(Careful\)/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /0\.7x \(Slow\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /0\.65x \(Careful\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /0\.7x \(Slow\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Play Slow \(0\.7x\)/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Loop Repeat-After-Me \(0\.7x\)/i })).toBeInTheDocument();
-    expect(screen.getByText(/Listen & Self-Compare Fallback/i)).toBeInTheDocument();
+    expect(screen.getByText(/Listen & Self-Compare Phonetic Breakdown/i)).toBeInTheDocument();
   });
 
   it('enforces accessible h1 landmarks, focus-trapped QuickJumpModal, and >=44px mobile touch targets', () => {
@@ -342,7 +343,7 @@ describe('LinguaMaster V8 Architecture, UX & A11y Upgrades', () => {
     );
     const h1 = document.querySelector('h1');
     expect(h1).not.toBeNull();
-    expect(h1?.textContent).toMatch(/Practice Center/i);
+    expect(h1?.textContent).toMatch(/Practice & Testing Center/i);
     unmount();
 
     const onClose = vi.fn();
